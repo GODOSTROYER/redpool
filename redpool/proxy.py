@@ -41,6 +41,7 @@ from redpool.config import bmc_tls_cafile, cfg
 from redpool.gofish_compat import ensure_gofish_compat
 from redpool.redfish_client import (
     CachedRedfishClient,
+    FreshJsonResponse,
     limit_session_to_one_connection,
     release_rest_response,
 )
@@ -863,6 +864,10 @@ class RedfishProxy:
         """
         if response is None:
             return None
+        if isinstance(response, FreshJsonResponse):
+            initial = response.take_initial_body()
+            if initial is not None:
+                return initial
         try:
             text = response.text
         except Exception:

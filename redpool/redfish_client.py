@@ -7,7 +7,7 @@ import json
 import socket
 from typing import TYPE_CHECKING, Any, Dict
 
-from redfish.rest.v1 import HttpClient, RestRequest, StaticRestResponse
+from redfish.rest.v1 import HttpClient, RestRequest, RestResponse, StaticRestResponse
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection
 
@@ -87,19 +87,40 @@ def limit_session_to_one_connection(client: Any) -> None:
     session.mount("http://", adapter)
 
 
-def _json_body_copy(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Detach a JSON object for cache storage (avoids shared mutable state)."""
-    return json.loads(json.dumps(body))
+class FreshJsonResponse(StaticRestResponse):
+    """Reuse the decoded JSON once. Later reads parse the cached text."""
+
+    def __init__(self, parsed: dict, **kwargs):
+        super().__init__(**kwargs)
+        # Shallow copies share this dict. Only the first pop returns the body.
+        self._initial = {"body": (self.read, parsed)}
+
+    def take_initial_body(self) -> dict | None:
+        """Reuse the first SDK parse once, unless the caller changed the body."""
+        first = self._initial.pop("body", None)
+        if first is not None and self.read is first[0]:
+            return first[1]
+        return None
+
+    @property
+    def dict(self):
+        initial = self.take_initial_body()
+        return initial if initial is not None else super().dict
 
 
-def _static_response_for_get(path: str, body: Dict[str, Any]) -> StaticRestResponse:
-    """Build a connection-free RestResponse from a parsed JSON body."""
-    return StaticRestResponse(
-        restreq=RestRequest(path, method="GET"),
-        Status=200,
-        Headers={"Content-Type": "application/json"},
-        Content=body,
-    )
+def _static_response_for_get(
+    path: str, payload: str, parsed: dict | None = None
+) -> StaticRestResponse:
+    """Build a connection-free response without re-encoding the cached text."""
+    fields = {
+        "restreq": RestRequest(path, method="GET"),
+        "Status": 200,
+        "Headers": {"Content-Type": "application/json"},
+        "Content": payload,
+    }
+    if parsed is not None:
+        return FreshJsonResponse(parsed, **fields)
+    return StaticRestResponse(**fields)
 
 
 def redfish_get_json(
@@ -121,7 +142,7 @@ def redfish_get_json(
 
 
 class CachedRedfishClient(HttpClient):
-    """Redfish client with JSON-body response caching (no cached RestResponse objects)."""
+    """Redfish client with serialized JSON response caching (no cached RestResponse objects)."""
 
     def __init__(self, base_client, cache, logger, auth_scope: str = "anon"):
         """Initialize with a base Redfish client and cache
@@ -256,9 +277,17 @@ class CachedRedfishClient(HttpClient):
                 except Exception:
                     body = None
                 if isinstance(body, dict):
-                    self.cache.set(cache_key, _json_body_copy(body))
+                    payload = json.dumps(body)
+                    self.cache.set(cache_key, payload)
                     release_rest_response(response)
-                    return _static_response_for_get(path, body)
+                    # The SDK parses a fresh tree on each access. Custom clients
+                    # may instead own and reuse their response dictionaries.
+                    parsed = (
+                        body
+                        if type(response) in (RestResponse, StaticRestResponse)
+                        else None
+                    )
+                    return _static_response_for_get(path, payload, parsed)
                 # Not a JSON object (XML, an array, no body): the caller gets the upstream
                 # response as it is, and nothing is cached.
 

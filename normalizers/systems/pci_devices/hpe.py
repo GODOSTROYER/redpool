@@ -681,64 +681,61 @@ def _physical_device_key(d: Dict[str, Any]) -> tuple:
     )
 
 
-def get_hpe_pcidevice_grouping(
-    client: Any,
-    collection_path: str,
-) -> Dict[str, list[str]]:
-    """Group backend PCIDevices by physical device. Returns group_id -> [backend_id, ...] sorted by FunctionNumber then Id.
+def group_hpe_pcidevices(
+    client: Any, members: list[Dict[str, Any]]
+) -> Dict[str, list[Dict[str, Any]]]:
+    """Keep the source records in the same order used for explicit function GETs."""
+    by_key: Dict[tuple, list[Dict[str, Any]]] = {}
+    seen: set[str] = set()
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        oid = (member.get("@odata.id") or "").strip()
+        if not oid:
+            continue
+        path = oid.split("?", 1)[0].rstrip("/")
+        if not path.startswith("/"):
+            path = "/redfish/v1/" + path.lstrip("/")
+        dev = redfish_get_json(client, path)
+        if not dev:
+            continue
+        dev_id = dev.get("Id")
+        dev_id = path.rsplit("/", 1)[-1] if dev_id is None else str(dev_id).strip()
+        if not dev_id or dev_id in seen:
+            continue
+        seen.add(dev_id)
+        by_key.setdefault(_physical_device_key(dev), []).append({**dev, "Id": dev_id})
 
-    collection_path should be the backend collection URL (e.g. /redfish/v1/Systems/1/PCIDevices).
-    group_id is the minimum Id in the group (string). Used to collapse multiple
-    functions (e.g. PCIDevices/1 and /2 same card) into one PCIeDevice with N functions.
-    """
-    out: Dict[str, list[str]] = {}
+    def function_order(dev: Dict[str, Any]) -> tuple[int, str]:
+        fn = dev.get("FunctionNumber")
+        return (fn if isinstance(fn, int) else 0, dev["Id"])
+
+    groups = {}
+    for records in by_key.values():
+        records.sort(key=function_order)
+        group_id = min(
+            (d["Id"] for d in records),
+            key=lambda i: (int(i) if i.isdigit() else 999999, i),
+        )
+        groups[group_id] = records
+    return groups
+
+
+def get_hpe_pcidevice_grouping(
+    client: Any, collection_path: str
+) -> Dict[str, list[str]]:
+    """Return the backend IDs for each physical device, ordered by function."""
     try:
         coll = redfish_get_json(client, collection_path)
-        if not coll:
-            return out
-        members = coll.get("Members") or []
-        if not members:
-            return out
-        # Collect (key, id, function_number) for each member
-        entries: list[tuple[tuple, str, int]] = []
-        for m in members:
-            if not isinstance(m, dict):
-                continue
-            odata_id = (m.get("@odata.id") or "").strip()
-            if not odata_id:
-                continue
-            path = odata_id.split("?", 1)[0]
-            if not path.startswith("/"):
-                path = "/redfish/v1/" + path.lstrip("/")
-            dev = redfish_get_json(client, path)
-            if not dev:
-                continue
-            key = _physical_device_key(dev)
-            dev_id = dev.get("Id")
-            if dev_id is None:
-                parts = path.rstrip("/").split("/")
-                dev_id = parts[-1] if parts else ""
-            dev_id = str(dev_id)
-            fn = dev.get("FunctionNumber")
-            if not isinstance(fn, int):
-                fn = 0
-            entries.append((key, dev_id, fn))
-        # Group by key; within group sort by FunctionNumber then Id
-        from collections import defaultdict
-
-        by_key: Dict[tuple, list[tuple[str, int]]] = defaultdict(list)
-        for key, dev_id, fn in entries:
-            by_key[key].append((dev_id, fn))
-        for key, ids_fns in by_key.items():
-            ids_fns.sort(key=lambda x: (x[1], x[0]))
-            ordered_ids = [x[0] for x in ids_fns]
-            group_id = min(
-                ordered_ids, key=lambda i: (int(i) if str(i).isdigit() else 999999, i)
-            )
-            out[group_id] = ordered_ids
+        groups = group_hpe_pcidevices(client, coll.get("Members") or [])
+        return {gid: [dev["Id"] for dev in group] for gid, group in groups.items()}
     except Exception:
-        pass
-    return out
+        return {}
+
+
+def hpe_function_member_ids(device_id: str, count: int) -> list[str]:
+    """Synthetic IDs are one-based group positions, not PCI function numbers."""
+    return [f"{device_id}/PCIeFunctions/{i}" for i in range(1, count + 1)]
 
 
 # -----------------------------------------------------------------------------
@@ -804,10 +801,7 @@ def _hpe_on_backend_error(
             )
             return (body, 200)
         # Request for collection: .../PCIeFunctions
-        member_ids = [
-            f"{device_odata_id}/PCIeFunctions/{i}"
-            for i in range(1, len(backend_ids) + 1)
-        ]
+        member_ids = hpe_function_member_ids(device_odata_id, len(backend_ids))
         coll_odata_id = f"{device_odata_id}/PCIeFunctions"
         body = build_synthetic_pcie_function_collection(coll_odata_id, member_ids)
         return (body, 200)

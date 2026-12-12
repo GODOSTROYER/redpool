@@ -7,23 +7,32 @@ Promotes Oem.Hpe.Links.PCIDevices to top-level PCIeDevices (as a Links-style
 array) so collectors can discover PCI devices via the standard Redfish path.
 The OEM link is left in place.
 
-Also registers a system response expander: expands PCIeDevices from the system's Chassis PCIeDevices
-and enriches PCIeFunctions from each device's collection.
+The system expander discovers functions from native chassis collections or
+from the function records in a legacy HPE PCI device collection.
 """
 
 from __future__ import annotations
 
 import copy
+import logging
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from redpool.redfish_client import redfish_get_json
+from redpool.redfish_client import redfish_get_json, release_rest_response
 
-from ..._shared.system_chassis import chassis_from_system_body
+from ..._shared.system_chassis import (
+    begin_system_chassis_memo,
+    chassis_for_system,
+    chassis_from_system_body,
+)
 from ...optional import OMIT
 from ...system_expanders import register_system_response_expander
 from ...types import NormalizationContext
 from ...url_rewrites import rewrite_odata_id
+from ..pci_devices.hpe import group_hpe_pcidevices, hpe_function_member_ids
 from .base import BaseComputerSystemNormalizer
+
+_log = logging.getLogger(__name__)
 
 
 def _hpe_pcie_devices(ctx: NormalizationContext) -> Dict[str, Any] | List[Any]:
@@ -126,141 +135,116 @@ class HPEComputerSystemNormalizer(BaseComputerSystemNormalizer):
 # -----------------------------------------------------------------------------
 
 
-def _expand_hpe_system_pcie_devices(
-    data: Dict[str, Any],
-    path: str,
-    client: Any,
-) -> Dict[str, Any]:
-    """Expand PCIeDevices for HPE systems.
+@dataclass(frozen=True)
+class _Device:
+    """A client-facing device and the source of its functions for this request."""
 
-    Preferred source is the system's Chassis PCIeDevices so that we get full PCIeDevice
-    resources. When that collection is missing or empty (some HPE models),
-    fall back to Systems/1/PCIDevices but expose the canonical
-    Systems/1/PCIeDevices/{id} URIs so generic Redfish clients can follow them.
-    """
-    pcie_devices = data.get("PCIeDevices")
-    if not isinstance(pcie_devices, list) or len(pcie_devices) != 1:
-        return data
-    link = pcie_devices[0]
-    if not isinstance(link, dict):
-        return data
-    odata_id = (link.get("@odata.id") or "").strip()
-    if not odata_id.endswith("/PCIeDevices"):
-        return data
-    if "/Systems/" not in path or path.rstrip("/").count("/") < 3:
-        return data
-    system_base = odata_id[: -len("/PCIeDevices")]
-    chassis = chassis_from_system_body(data) or "/redfish/v1/Chassis/1"
-    chassis_prefix = f"{chassis}/PCIeDevices"
-    systems_prefix = f"{system_base}/PCIeDevices"
-    chassis_coll = redfish_get_json(client, chassis_prefix)
+    uri: str
+    source: str | None
+    legacy_functions: int = 0
 
-    chassis_links: list[Dict[str, Any]] = []
-    if chassis_coll:
-        coll = chassis_coll
-        for m in coll.get("Members") or []:
-            odata = (m.get("@odata.id") or "").strip() if isinstance(m, dict) else ""
-            if odata:
-                chassis_links.append(
-                    {"@odata.id": odata.replace(chassis_prefix, systems_prefix)}
-                )
 
-    if chassis_links:
-        data = dict(data)
-        data["PCIeDevices"] = chassis_links
-        return data
+def _linked_ids(members: Any) -> list[str]:
+    if not isinstance(members, list):
+        return []
+    return [
+        oid.strip().rstrip("/")
+        for member in members
+        if isinstance(member, dict)
+        and isinstance(oid := member.get("@odata.id"), str)
+        and oid.strip()
+    ]
 
-    # Fallback: Chassis PCIeDevices missing, empty, or members lack @odata.id
-    # (some iLO firmware returns blank @odata.id).  Use Systems/PCIDevices instead.
-    pcidev_path = system_base.rstrip("/") + "/PCIDevices"
-    pcidev_coll = redfish_get_json(client, pcidev_path)
-    members: list[Dict[str, Any]] = []
-    if pcidev_coll:
-        members = pcidev_coll.get("Members") or []
 
-    if not members:
-        return data
+def _collection_ids(client: Any, path: str) -> tuple[int, list[str]]:
+    """Distinguish a missing collection from an empty one or a failed read."""
+    response = client.get(path)
+    try:
+        if response.status != 200:
+            return response.status, []
+        members = response.dict.get("Members")
+        if not isinstance(members, list):
+            return 0, []
+        return 200, _linked_ids(members)
+    finally:
+        release_rest_response(response)
 
-    data = dict(data)
-    # Group backend PCIDevices by physical device so multi-function cards
-    # appear as a single PCIeDevice (the collector sees function_count > 1).
-    from normalizers.systems.pci_devices.hpe import get_hpe_pcidevice_grouping
 
-    pcidev_path = system_base.rstrip("/") + "/PCIDevices"
-    grouping = get_hpe_pcidevice_grouping(client, pcidev_path)
-    if grouping:
-        pcie_links = [
-            {"@odata.id": f"{systems_prefix}/{gid}"}
-            for gid in sorted(
-                grouping, key=lambda i: (int(i) if i.isdigit() else 999, i)
-            )
+def _expand_devices(data: Dict[str, Any], system: str, client: Any) -> list[_Device]:
+    canonical = system + "/PCIeDevices"
+    chassis = chassis_from_system_body(data)
+    if not chassis:
+        begin_system_chassis_memo()
+        chassis = chassis_for_system(client, system.rsplit("/", 1)[-1])
+    if not chassis:
+        return []
+    source = chassis + "/PCIeDevices"
+    status, devices = _collection_ids(client, source)
+    if status not in (200, 404):
+        return []
+    if devices:
+        return [
+            _Device(canonical + uri[len(source) :], uri)
+            for uri in dict.fromkeys(devices)
+            if uri.startswith(source + "/")
         ]
-    else:
-        pcie_links = []
-        for m in members:
-            if not isinstance(m, dict):
-                continue
-            member_id = (m.get("@odata.id") or "").rstrip("/").split("/")[-1]
-            if member_id:
-                pcie_links.append({"@odata.id": f"{systems_prefix}/{member_id}"})
-    if not pcie_links:
-        return data
-    data["PCIeDevices"] = pcie_links
-    return data
 
-
-def _enrich_hpe_system_pcie_functions(
-    data: Dict[str, Any],
-    path: str,
-    client: Any,
-    *,
-    proxy_request: Optional[Any] = None,
-    backend_client: Optional[Any] = None,
-    server_metadata: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Populate ComputerSystem.PCIeFunctions from each PCIeDevice's PCIeFunctions collection."""
-    if "/Systems/" not in path:
-        return data
-    suffix = path.rstrip("/").split("/Systems/")[-1]
-    if "/" in suffix:
-        return data
-    pcie_devices = data.get("PCIeDevices")
-    if not isinstance(pcie_devices, list) or len(pcie_devices) == 0:
-        return data
-    all_links: List[Dict[str, str]] = []
-    for item in pcie_devices:
-        if not isinstance(item, dict):
-            continue
-        odata_id = (item.get("@odata.id") or "").rstrip("/")
-        if not odata_id:
-            continue
-        pcie_functions_path = odata_id + "/PCIeFunctions"
-        coll: Optional[Dict[str, Any]] = None
-        if (
-            proxy_request is not None
-            and backend_client is not None
-            and server_metadata is not None
-        ):
-            coll, _, status, *_ = proxy_request(
-                path=pcie_functions_path,
-                method="GET",
-                backend_client=backend_client,
-                server_metadata=server_metadata,
+    # Older iLOs expose one HpeServerPciDevice per function. Reuse the same
+    # physical grouping as the explicit route, without probing synthetic URLs.
+    source = system + "/PCIDevices"
+    collection = redfish_get_json(client, source)
+    members = collection.get("Members") or []
+    links = _linked_ids(members)
+    if any(not uri.startswith(source + "/") for uri in links):
+        return []
+    groups = group_hpe_pcidevices(client, members)
+    if not groups:
+        # Keep advertised devices even if their records could not be read.
+        return [_Device(rewrite_odata_id(uri), None) for uri in dict.fromkeys(links)]
+    # A sparse or paginated group cannot prove the synthetic function IDs.
+    complete = (
+        collection.get("@odata.type")
+        == "#HpeServerPciDeviceCollection.HpeServerPciDeviceCollection"
+        and not collection.get("Members@odata.nextLink")
+        and collection.get("Members@odata.count", len(members)) == len(members)
+        and sum(map(len, groups.values())) == len(members)
+        and set(links)
+        == {f"{source}/{d['Id']}" for group in groups.values() for d in group}
+    )
+    result = []
+    for gid in sorted(groups, key=lambda i: (int(i) if i.isdigit() else 999, i)):
+        group = groups[gid]
+        # Only a complete group of legacy function records can back synthesis.
+        legacy = complete and all(
+            str(record.get("@odata.type", "")).endswith(".HpeServerPciDevice")
+            and record.get("BusNumber") is not None
+            and record.get("DeviceNumber") is not None
+            and type(record.get("FunctionNumber")) is int
+            and "PCIeFunctions" not in record
+            for record in group
+        )
+        result.append(
+            _Device(
+                f"{canonical}/{gid}", f"{source}/{gid}", len(group) if legacy else 0
             )
-            if status != 200:
-                coll = None
-        else:
-            coll = redfish_get_json(client, pcie_functions_path)
-        if isinstance(coll, dict):
-            for m in coll.get("Members") or []:
-                if isinstance(m, dict) and m.get("@odata.id"):
-                    all_links.append({"@odata.id": m["@odata.id"]})
-    if not all_links:
-        return data
-    out = dict(data)
-    out["PCIeFunctions"] = all_links
-    out["PCIeFunctions@odata.count"] = len(all_links)
-    return out
+        )
+    return result
+
+
+def _function_ids(client: Any, device: _Device) -> list[str]:
+    if not device.source:
+        return []
+    # A legacy record may omit the link even when a native collection exists.
+    # Its native IDs win, as on the explicit route. Never synthesize on denial.
+    source = device.source + "/PCIeFunctions"
+    status, members = _collection_ids(client, source)
+    if status == 404 and device.legacy_functions:
+        return hpe_function_member_ids(device.uri, device.legacy_functions)
+    return [
+        device.uri + uri[len(device.source) :]
+        for uri in members
+        if uri.startswith(source + "/")
+    ]
 
 
 def expand_system_response_hpe(
@@ -272,17 +256,44 @@ def expand_system_response_hpe(
     backend_client: Optional[Any] = None,
     server_metadata: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """HPE system response expander: expand PCIeDevices from Chassis, then enrich PCIeFunctions."""
-    data = _expand_hpe_system_pcie_devices(data, path, client)
-    data = _enrich_hpe_system_pcie_functions(
-        data,
-        path,
-        client,
-        proxy_request=proxy_request,
-        backend_client=backend_client,
-        server_metadata=server_metadata,
-    )
-    return data
+    """Resolve native links with the current client in both live and fixture mode."""
+    system = path.split("?", 1)[0].rstrip("/")
+    if "/Systems/" not in system or "/" in system.split("/Systems/", 1)[1]:
+        return data
+    links = list(dict.fromkeys(_linked_ids(data.get("PCIeDevices"))))
+    if not links:
+        return data
+    if links == [system + "/PCIeDevices"]:
+        devices = _expand_devices(data, system, client)
+        if not devices:
+            return data
+        data = {**data, "PCIeDevices": [{"@odata.id": d.uri} for d in devices]}
+    else:
+        # Already a list of device resources, rather than a promoted OEM link.
+        devices = [_Device(uri, uri) for uri in links]
+
+    # Preserve standard links, including any extra fields on them. One failed
+    # optional collection must not undo discovery on the other devices.
+    functions = {
+        ref["@odata.id"]: ref
+        for ref in data.get("PCIeFunctions") or []
+        if isinstance(ref, dict) and ref.get("@odata.id")
+    }
+    for device in devices:
+        try:
+            for uri in _function_ids(client, device):
+                functions.setdefault(uri, {"@odata.id": uri})
+        except Exception:
+            _log.debug(
+                "Could not read PCIe functions for %s", device.uri, exc_info=True
+            )
+    if not functions:
+        return data
+    return {
+        **data,
+        "PCIeFunctions": list(functions.values()),
+        "PCIeFunctions@odata.count": len(functions),
+    }
 
 
 # Register so the proxy can look up by vendor

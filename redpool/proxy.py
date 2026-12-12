@@ -1098,7 +1098,6 @@ class RedfishProxy:
                 model=server_metadata.model,
                 resource_path=path,
             )
-            normalized_data = _apply_select(normalized_data, path)
             self._record_metrics(
                 vendor_label,
                 model_label,
@@ -1574,6 +1573,9 @@ class RedfishProxy:
                         )
                     except Exception:
                         pass
+                # Expanders need the source links. Project only the final document
+                # so they cannot reintroduce fields excluded by the client.
+                normalized_data = _apply_select(normalized_data, path)
             return (
                 normalized_data,
                 server_metadata,

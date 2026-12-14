@@ -279,6 +279,8 @@ def expand_system_response_hpe(
     data = _expand_hpe_system_pcie_devices(data, path, client)
     # The proxy projects the system before expansion. Avoid one collection
     # lookup per device when the client did not request function data.
+    # Match the top-level property names used by redpool.proxy._apply_select
+    # for comma-separated paths and repeated $select parameters.
     if query:
         values = parse_qs(query).get("$select", [])
         selected = {

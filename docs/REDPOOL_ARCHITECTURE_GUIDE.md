@@ -185,6 +185,22 @@ A rule that applies to a single vendor is that vendor's `field_map`, `prefetch`,
 
 A client path the BMC does not serve is handled by that rewrite hook. HPE `Systems/PCIeDevices/{id}` is served from `Chassis/PCIeDevices/{id}` inside `normalizers/systems/pci_devices/hpe.py`, which merges the chassis device and evaluates the HPE field map.
 
+For HPE systems, use native PCIe links when available. An empty device array can be a placeholder when iLO also advertises the same system's `PCIDevices` collection. The expander follows the first linked chassis, validates the collection and skips blank device links. An empty or missing chassis collection allows discovery from HPE records. A denial or an incomplete page does not.
+
+When HPE records describe several functions of one card, the lowest record ID names the device. Public function links use one-based positions ordered by `FunctionNumber`. The function's `FunctionId` retains the controller's number. An unreadable row could change those positions, so stop the walk, keep known device links and withhold synthetic functions. A missing function number on an identifiable card affects that card alone. Publish a system function total only when all memberships are known.
+
+A direct read of an OEM device can be the first request. Before showing a generated function link, Redpool checks the other rows that could change its port order. It reuses the row already fetched. For up to 60 seconds the same client can reuse the set of verified IDs for this system. A fresh walk replaces the set immediately. An incomplete collection can leave it empty. This avoids repeating a failed walk for every device. Native links remain visible and a direct function request still checks the controller.
+
+When a required discovery read fails and the public URL returns 404, the proxy reports the controller error and keeps its retry guidance. A successful native read still wins. An upstream timeout can return 504. A transport failure with no specific status returns 503.
+
+The system read uses advertised function collections and avoids probing every OEM record for undocumented endpoints. A direct member read returns 502 if the controller identifies a different device or function. When Redpool builds a collection locally, it groups devices before applying `$skip` and `$top`. When the controller supplies only partial membership or an opaque cursor, Redpool preserves the controller's pages. The proxy protects repeated slashes in tokens from the Redfish client's URL cleanup.
+
+If neither list gives a complete answer, Redpool uses the source of each device link on a valid page, including a first page with no query. It remembers that choice for up to 60 seconds for the same client, system and chassis. A later page replaces the choice only for the devices it lists. A failed list read cannot switch a device, its functions or its other resources to a different card with the same ID. If both cards exist and the source is unknown, Redpool reports the failed lookup or returns 502. Fetch the device page again to identify the card.
+
+JSON `$format` options, including media type parameters, and a lone numeric cache buster (`_`, `cacheBust` or `cacheBuster`) do not start a page. Redpool forwards unknown query parameters as possible controller cursors.
+
+Use `$select=PCIeDevices` to avoid function discovery, or request `PCIeFunctions` and `PCIeFunctions@odata.count` explicitly. The proxy applies its common projection before expansion. Verifying links hidden by projection can require an extra system GET. A bare `$select=*` retains OData annotations only. Omit `$select` to get the full system.
+
 ### The proxy does not normalize
 
 `redpool/proxy.py` fetches, rewrites URLs, and calls the registered normalizer. Vendor branches, property fixes, enum mapping, OEM relocation, and schema cleanup stay in `normalizers/`. `redfish-inventory-exporter` stays a generic scrape. Fishymetrics is a third-party tree: confirm before editing it, and prefer a normalizer when the raw payload already has the data.

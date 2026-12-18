@@ -18,25 +18,51 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import defaultdict
 from typing import Any, Dict, Optional
+from urllib.parse import parse_qsl
 
 from redpool import pci_ids
-from redpool.redfish_client import redfish_get_json
+from redpool.redfish_client import redfish_get_json, release_rest_response
 
-from ..._shared.system_chassis import begin_system_chassis_memo, chassis_for_system
 from ...evaluator import evaluate
 from ...optional import omit_if_null
 from ...pci_class_code import normalize_pci_class_code, pci_id_to_int
 from ...pcie_display import coalesce_pcie_device_model, prefer_pcie_device_product_model
 from ...apply import normalize_resource
 from ...request_rewrites import (
+    FETCH_ORIGINAL,
+    FetchOriginal,
+    InvalidRewriteResponse,
     RequestRewriteRule,
     RewriteCall,
+    RewriteFailure,
+    filter_page_query,
     register_request_rewrite,
+    sdk_page_query,
 )
-from ...types import NormalizationContext
+from ...types import NormalizationContext, PrefetchRedfishClient, RedfishGetResponse
 from ...url_rewrites import rewrite_odata_id
 from ...vendor_id import normalize_vendor_id
+from ._hpe_membership import (
+    Device,
+    chassis_link_ids,
+    child_id,
+    collection_ids,
+    complete_array,
+    forget_device_pages,
+    is_hpe_pci_type,
+    member_ids,
+    member_path,
+    note_device_page,
+    page_uses_chassis,
+    promoted_collection,
+    read_document,
+    read_with_status,
+    record_membership,
+    system_chassis,
+    verified_rows,
+)
 from .base import (
     COLLECTION_MAPPING,
     BaseSystemsPCIeDeviceNormalizer,
@@ -140,17 +166,31 @@ def _effective_hpe_slot(ctx: NormalizationContext) -> Dict[str, Any]:
 
 def _is_hpe_pci_device(ctx: NormalizationContext) -> bool:
     """True for an iLO ``HpeServerPciDevice`` payload. HPE also serves standard PCIeDevices."""
-    return "HpeServerPciDevice" in ctx.odata_type
+    return is_hpe_pci_type(ctx.odata_type)
 
 
 def _hpe_pcie_interface(ctx: NormalizationContext) -> Dict[str, Any]:
     return {} if _is_hpe_pci_device(ctx) else pcie_interface(ctx)
 
 
-def _hpe_pcie_functions_link(ctx: NormalizationContext) -> Dict[str, Any]:
-    if _is_hpe_pci_device(ctx):
-        return {"@odata.id": f"{rewrite_odata_id(ctx.odata_id)}/PCIeFunctions"}
-    return pcie_functions_link(ctx)
+def _hpe_pcie_functions_link(ctx: NormalizationContext) -> Dict[str, Any] | None:
+    if not _is_hpe_pci_device(ctx):
+        return pcie_functions_link(ctx)
+    path = rewrite_odata_id(ctx.odata_id).rstrip("/") + "/PCIeFunctions"
+    if "PCIeFunctions" in ctx.data:
+        link = ctx.data["PCIeFunctions"]
+        uri = link.get("@odata.id") if isinstance(link, dict) else None
+        if not isinstance(uri, str) or rewrite_odata_id(uri) not in (path, path + "/"):
+            return None
+    else:
+        fn = ctx.data.get("FunctionNumber")
+        if (
+            type(fn) is not int
+            or fn < 0
+            or not ctx.prefetched.get("verified_functions")
+        ):
+            return None
+    return {"@odata.id": path}
 
 
 def _hpe_status(ctx: NormalizationContext) -> Dict[str, Any]:
@@ -203,6 +243,41 @@ class HpeSystemsPCIeDeviceNormalizer(BaseSystemsPCIeDeviceNormalizer):
     - Fills in Manufacturer and Model from pci.ids when missing.
     """
 
+    def prefetch(self, ctx: NormalizationContext) -> None:
+        """Verify generated links for both raw and rewritten OEM device reads."""
+        super().prefetch(ctx)
+        fn = ctx.data.get("FunctionNumber")
+        if (
+            ctx.client is None
+            or not _is_hpe_pci_device(ctx)
+            or "PCIeFunctions" in ctx.data
+            or type(fn) is not int
+            or fn < 0
+            or not isinstance(ctx.odata_id, str)
+        ):
+            return
+        path = rewrite_odata_id(ctx.odata_id).rstrip("/")
+        collection, _, member = path.rpartition("/")
+        system, _, kind = collection.rpartition("/")
+        if kind != "PCIeDevices" or not child_id(system, "/redfish/v1/Systems"):
+            return
+        single = ctx.prefetched.get("single_row", False)
+        if not single:
+            known = verified_rows(ctx.client, collection)
+            if known is not None:
+                ctx.prefetched["verified_functions"] = member in known
+                return
+        groups = get_hpe_pcidevice_grouping(
+            ctx.client,
+            system + "/PCIDevices",
+            single_row=member if single else None,
+            known_row=(member, ctx.data),
+            required_row=member,
+        )
+        ctx.prefetched["verified_functions"] = any(
+            member in (device.records or ()) for device in groups or ()
+        )
+
     def field_map(self) -> Dict[str, Any]:
         fm = super().field_map()
 
@@ -244,7 +319,7 @@ class HpeSystemsPCIeDeviceNormalizer(BaseSystemsPCIeDeviceNormalizer):
             "Manufacturer": lambda ctx: normalize_vendor_id(_manufacturer_raw(ctx)),
             "Model": _model,
             "PCIeInterface": _hpe_pcie_interface,
-            "PCIeFunctions": _hpe_pcie_functions_link,
+            "PCIeFunctions": omit_if_null(_hpe_pcie_functions_link),
             "Status": _hpe_status,
             "Links": _hpe_links,
             "Oem": pci_device_oem,
@@ -458,13 +533,8 @@ def merge_chassis_pcie_device_with_systems(
 # -----------------------------------------------------------------------------
 
 
-def _system_id_from_path(path: str) -> Optional[str]:
-    m = re.search(r"/redfish/v1/Systems/([^/]+)", path)
-    return m.group(1) if m else None
-
-
 def _hpe_systems_pcie_matches(path: str) -> bool:
-    return "/Systems/" in path and "/PCIeDevices" in path
+    return re.match(r"/redfish/v1/Systems/[^/]+/PCIeDevices(?:/|$)", path) is not None
 
 
 _DEFAULT_CHASSIS = "/redfish/v1/Chassis/1"
@@ -511,47 +581,6 @@ def _hpe_systems_pcie_response_rewrite(
 # -----------------------------------------------------------------------------
 # Conditional fallback when the Chassis PCIeDevices collection is empty (e.g. DL360, DL380)
 # -----------------------------------------------------------------------------
-
-
-def hpe_chassis_pcie_devices_empty(
-    client: Any, chassis: str = _DEFAULT_CHASSIS
-) -> bool:
-    """Return True if {chassis}/PCIeDevices is missing, has no Members, or all Members lack @odata.id.
-
-    Some iLO firmware versions return Members with blank @odata.id, making
-    the collection unusable even though Members@odata.count > 0.
-    """
-    try:
-        coll = redfish_get_json(client, f"{chassis}/PCIeDevices")
-        if not coll:
-            return True
-        members = coll.get("Members") or []
-        return not any(
-            isinstance(m, dict) and (m.get("@odata.id") or "").strip() for m in members
-        )
-    except Exception:
-        return True
-
-
-def hpe_systems_pcie_fallback_rewrite(path: str) -> tuple[str, str, str]:
-    """When chassis PCIeDevices is empty: backend from Systems/PCIDevices, rewrite PCIDevices -> PCIeDevices.
-
-    Returns (backend_path, from_prefix, to_prefix).
-    """
-    backend_path = path.replace("/PCIeDevices", "/PCIDevices")
-    # Extract system id from path: /redfish/v1/Systems/1/PCIeDevices/3 -> 1
-    parts = path.strip("/").split("/")
-    try:
-        i = parts.index("Systems")
-        if i + 1 < len(parts):
-            system_id = parts[i + 1]
-        else:
-            system_id = "1"
-    except ValueError:
-        system_id = "1"
-    from_prefix = f"/redfish/v1/Systems/{system_id}/PCIDevices"
-    to_prefix = f"/redfish/v1/Systems/{system_id}/PCIeDevices"
-    return (backend_path, from_prefix, to_prefix)
 
 
 def _first_int(*values: Any) -> int | None:
@@ -615,7 +644,7 @@ def build_synthetic_pcie_function_from_pcidevice(
     # DeviceClass is an enum without null: left out when the class is unknown.
     device_class = device_class_from_pci_class(base_class)
     function_number = _first_int(
-        oem.get("FunctionNumber"), device_body.get("FunctionNumber")
+        device_body.get("FunctionNumber"), oem.get("FunctionNumber")
     )
     # Keep function Name aligned with the underlying PCIDevice Name so the
     # collector's device.Name (taken from the first function) matches the
@@ -668,77 +697,170 @@ def build_synthetic_pcie_function_collection(
 # -----------------------------------------------------------------------------
 
 
-def _physical_device_key(d: Dict[str, Any]) -> tuple:
-    """Key for grouping HpeServerPciDevice by physical device."""
-    return (
-        d.get("SegmentNumber"),
-        d.get("BusNumber"),
-        d.get("DeviceNumber"),
+def _empty_slot_location(d: dict[str, Any]) -> str | None:
+    """Recognize explicitly empty slots and drive bays in iLO inventory."""
+    location = d.get("StructuredName")
+    if (
+        d.get("VendorID") == d.get("DeviceID") == 0xFFFF
+        and isinstance(location, str)
+        and location.strip()
+        and re.fullmatch(r"Empty (slot|Drive Bay) [0-9]+", d.get("Name", ""), re.I)
+        and "PCIeFunctions" not in d
+    ):
+        return location.strip()
+    return None
+
+
+def _physical_device_key(d: dict[str, Any]) -> tuple | None:
+    """Separate explicitly empty locations even if firmware reuses the address."""
+    address = (d.get("SegmentNumber"), d.get("BusNumber"), d.get("DeviceNumber"))
+    ids = (
         d.get("VendorID"),
         d.get("DeviceID"),
         d.get("SubsystemVendorID"),
         d.get("SubsystemDeviceID"),
     )
+    if any(type(n) is not int or n < 0 for n in address):
+        return None
+    parsed = tuple(pci_id_to_int(v) for v in ids)
+    if any(v not in (None, "") and n is None for v, n in zip(ids, parsed)):
+        return None
+    return address, parsed, _empty_slot_location(d)
+
+
+def _valid_oem_card(dev: dict[str, Any], member: str) -> bool:
+    """Require an identifiable HpeServerPciDevice before using its data."""
+    oem = dev.get("Oem", {})
+    return (
+        str(dev.get("Id", member)) == member
+        and is_hpe_pci_type(dev.get("@odata.type"))
+        and isinstance(dev.get("Name", ""), str)
+        and isinstance(oem, dict)
+        and isinstance(oem.get("Hpe", {}), dict)
+    )
+
+
+def _member_order(member: str) -> tuple[int, str]:
+    return (int(member) if member.isdigit() else 999999, member)
+
+
+def _native_function_parent(
+    row: dict[str, Any], public: str, source: str
+) -> str | None:
+    """Only the two local spellings of this same device can own its functions."""
+    link = row.get("PCIeFunctions")
+    uri = link.get("@odata.id") if isinstance(link, dict) else None
+    if isinstance(uri, str):
+        for parent in (public, source):
+            if uri.removesuffix("/") == parent + "/PCIeFunctions":
+                return parent
+    return None
 
 
 def get_hpe_pcidevice_grouping(
-    client: Any,
+    client: PrefetchRedfishClient,
     collection_path: str,
-) -> Dict[str, list[str]]:
-    """Group backend PCIDevices by physical device. Returns group_id -> [backend_id, ...] sorted by FunctionNumber then Id.
+    *,
+    body: dict[str, Any] | None = None,
+    single_row: str | None = None,
+    known_row: tuple[str, dict[str, Any]] | None = None,
+    required_row: str | None = None,
+    failure: RewriteFailure | None = None,
+) -> tuple[Device, ...] | None:
+    """A complete list establishes device links even if a row cannot establish functions."""
+    canonical = collection_path.removesuffix("/PCIDevices") + "/PCIeDevices"
+    members = collection_ids(client, collection_path, body=body, failure=failure)
+    if members is None:
+        if single_row is None:
+            record_membership(client, canonical, ())
+        return None
+    if required_row is not None and required_row not in members:
+        # A complete collection already excludes the requested device. Any
+        # failures reading other rows would be unrelated to this 404.
+        return None
+    if single_row is not None:
+        # A mixed-firmware alias refers to one row outside the chassis range.
+        if single_row not in members:
+            return None
+        members = (single_row,)
+    elif required_row is not None and known_row is None:
+        # A controller-supplied function link does not depend on other rows.
+        # Check its own parent before an unrelated failed read can stop the walk.
+        members = (required_row, *(i for i in members if i != required_row))
+    # Retain every known link, including rows we may never reach after a timeout.
+    devices = {
+        i: Device(f"{canonical}/{i}", f"{collection_path}/{i}", None)
+        for i in sorted(members, key=_member_order)
+    }
 
-    collection_path should be the backend collection URL (e.g. /redfish/v1/Systems/1/PCIDevices).
-    group_id is the minimum Id in the group (string). Used to collapse multiple
-    functions (e.g. PCIDevices/1 and /2 same card) into one PCIeDevice with N functions.
-    """
-    out: Dict[str, list[str]] = {}
-    try:
-        coll = redfish_get_json(client, collection_path)
-        if not coll:
-            return out
-        members = coll.get("Members") or []
-        if not members:
-            return out
-        # Collect (key, id, function_number) for each member
-        entries: list[tuple[tuple, str, int]] = []
-        for m in members:
-            if not isinstance(m, dict):
-                continue
-            odata_id = (m.get("@odata.id") or "").strip()
-            if not odata_id:
-                continue
-            path = odata_id.split("?", 1)[0]
-            if not path.startswith("/"):
-                path = "/redfish/v1/" + path.lstrip("/")
-            dev = redfish_get_json(client, path)
-            if not dev:
-                continue
-            key = _physical_device_key(dev)
-            dev_id = dev.get("Id")
-            if dev_id is None:
-                parts = path.rstrip("/").split("/")
-                dev_id = parts[-1] if parts else ""
-            dev_id = str(dev_id)
-            fn = dev.get("FunctionNumber")
-            if not isinstance(fn, int):
-                fn = 0
-            entries.append((key, dev_id, fn))
-        # Group by key; within group sort by FunctionNumber then Id
-        from collections import defaultdict
+    def result() -> tuple[Device, ...]:
+        rows = tuple(devices.values())
+        if single_row is None:
+            record_membership(client, canonical, rows)
+        return rows
 
-        by_key: Dict[tuple, list[tuple[str, int]]] = defaultdict(list)
-        for key, dev_id, fn in entries:
-            by_key[key].append((dev_id, fn))
-        for key, ids_fns in by_key.items():
-            ids_fns.sort(key=lambda x: (x[1], x[0]))
-            ordered_ids = [x[0] for x in ids_fns]
-            group_id = min(
-                ordered_ids, key=lambda i: (int(i) if str(i).isdigit() else 999999, i)
-            )
-            out[group_id] = ordered_ids
-    except Exception:
-        pass
-    return out
+    groups: dict[tuple, list[tuple[int, str, dict[str, Any]]]] = defaultdict(list)
+    addresses: dict[tuple, list[tuple]] = defaultdict(list)
+    id_fields: dict[tuple, set[tuple[bool, ...]]] = defaultdict(set)
+    ambiguous: set[tuple] = set()
+    for member in members:
+        path = devices[member].source
+        public = devices[member].canonical
+        dev: dict[str, Any] | None
+        if known_row is not None and known_row[0] == member:
+            dev = known_row[1]
+        else:
+            dev, _ = read_with_status(client, path, member=public, failure=failure)
+        # An unidentified row could precede any other function in its group.
+        # Stop immediately: even a successful later read cannot prove ordinals.
+        if not dev or not _valid_oem_card(dev, member):
+            return result()
+        parent = _native_function_parent(dev, public, path)
+        if parent:
+            devices[member] = Device(public, parent)
+            if member == required_row:
+                return (devices[member],)
+        key = _physical_device_key(dev)
+        if key is None:
+            return result()
+        address, ids, _ = key
+        id_fields[address].add(tuple(i is not None for i in ids))
+        fn = dev.get("FunctionNumber")
+        if type(fn) is int and fn >= 0:
+            addresses[address, fn].append(key)
+        if "PCIeFunctions" in dev:
+            # An advertised collection and synthetic rows cannot be merged.
+            ambiguous.add(key)
+            continue
+        if type(fn) is not int or fn < 0:
+            ambiguous.add(key)
+            continue
+        groups[key].append((fn, member, dev))
+
+    # A repeated address is safe only when *every* row identifies a different
+    # empty location. A real device or a repeated location blocks the whole set.
+    for keys in addresses.values():
+        if len(keys) > 1:
+            slots = {location for _, _, location in keys}
+            if None in slots or len(slots) != len(keys):
+                ambiguous.update(keys)
+
+    for key, entries in groups.items():
+        # Losing an ID on just one function could split a card and reassign
+        # its ordinals. Other bus/device addresses are still independent.
+        if key in ambiguous or len(id_fields[key[0]]) > 1:
+            continue
+        # The group is named for its minimum backend ID. Function ordinals
+        # instead follow FunctionNumber, then backend ID.
+        records = {member: dev for _, member, dev in sorted(entries)}
+        group = min(records, key=_member_order)
+        for member in records:
+            if member != group:
+                del devices[member]
+        devices[group] = Device(
+            f"{canonical}/{group}", f"{collection_path}/{group}", records
+        )
+    return result()
 
 
 # -----------------------------------------------------------------------------
@@ -747,109 +869,544 @@ def get_hpe_pcidevice_grouping(
 
 
 def _hpe_resolve_backend(client: Any, path: str) -> tuple[str, str, str]:
-    """Resolve backend: use Systems/PCIDevices when the system's Chassis PCIeDevices is empty."""
-    begin_system_chassis_memo()
-    system_id = _system_id_from_path(path)
-    chassis = chassis_for_system(client, system_id) if system_id else None
-    default_backend = _hpe_systems_pcie_backend_path(path, chassis)
-    from_default, to_default = _hpe_systems_pcie_response_rewrite(path, chassis)
-    if not _CHASSIS_PCIE_RE.search(default_backend):
-        return (default_backend, from_default, to_default)
-    if not hpe_chassis_pcie_devices_empty(client, chassis or _DEFAULT_CHASSIS):
-        return (default_backend, from_default, to_default)
-    return hpe_systems_pcie_fallback_rewrite(path)
+    prepared = _hpe_prepare_get(client, path)
+    if prepared is None:
+        raise InvalidRewriteResponse("Cannot identify the source of this HPE device")
+    return prepared[0]
+
+
+def _unverified_member_get(
+    client: PrefetchRedfishClient,
+    route: tuple[str, str, str],
+    other: str,
+    device_id: str,
+    page_query: str | None,
+    failure: RewriteFailure | None,
+) -> tuple[tuple[str, str, str], Any] | None:
+    """A failed list cannot make a successful but ambiguous card authoritative."""
+    if page_query is None:
+        return None  # A lookup-only call cannot transfer a response.
+    backend, _, public = route
+    url = f"{backend}?{sdk_page_query(page_query)}" if page_query else backend
+    response: RedfishGetResponse | None
+    response = client.get(url)
+    try:
+        # Leave every definitive error alone. In particular a denial must
+        # never be retried through another spelling of the device URL.
+        if response.status == 200:
+            _, status = read_with_status(
+                client,
+                f"{other}/{device_id}",
+                member=f"{public}/{device_id}",
+                failure=failure,
+            )
+            if status != 404:
+                return None
+        result = route, response
+        response = None
+        return result
+    finally:
+        release_rest_response(response)
+
+
+def _unresolved_get(
+    client: PrefetchRedfishClient,
+    chassis_route: tuple[str, str, str],
+    oem_route: tuple[str, str, str],
+    device_id: str | None,
+    page_query: str | None,
+    failure: RewriteFailure | None,
+    failed_list: str | None = None,
+) -> tuple[tuple[str, str, str], Any] | None:
+    """Resolve a page or member when unfiltered lists cannot identify its source."""
+    _, cards, public = chassis_route
+    source = oem_route[1]
+    response: RedfishGetResponse | None
+    if not device_id:
+        if not page_query:
+            return chassis_route, None
+        query = sdk_page_query(page_query)
+        # Query both spellings only on a 404. Keep the response that actually
+        # supplied the page, including its headers, for the proxy.
+        route = oem_route if failed_list == source else chassis_route
+        response = client.get(f"{route[1]}?{query}")
+        if response.status == 404 and failed_list is None:
+            release_rest_response(response)
+            route = oem_route
+            response = client.get(f"{source}?{query}")
+        try:
+            if response.status == 200:
+                note_device_page(client, public, cards, route[1], response.dict)
+            result = route, response
+            response = None
+            return result
+        finally:
+            release_rest_response(response)
+
+    # The device and its functions must always use the same parent. Never
+    # switch to a namesake because one function happens to be missing.
+    device = f"{public}/{device_id}"
+    native = page_uses_chassis(client, device, cards)
+    if native is not None:
+        return (chassis_route if native else oem_route), None
+    if failed_list is not None:
+        route, other = (
+            (chassis_route, source) if failed_list == cards else (oem_route, cards)
+        )
+        return _unverified_member_get(
+            client, route, other, device_id, page_query, failure
+        )
+    # Only a definite 404 rules out one of the two possible parents. A
+    # denial or transport failure leaves the device's identity unresolved.
+    for root, alternative in ((cards, oem_route), (source, chassis_route)):
+        row, status = read_with_status(
+            client, f"{root}/{device_id}", member=device, failure=failure
+        )
+        if status == 404:
+            return alternative, None
+        if status != 200:
+            if failure is not None and failure.status is None and 400 <= status < 600:
+                failure.status = status
+            return None
+        if row is None or str(row.get("Id", device_id)) != device_id:
+            raise InvalidRewriteResponse("HPE returned a different PCIe member")
+    raise InvalidRewriteResponse(
+        "Two HPE cards share this ID without an identified source"
+    )
+
+
+def _hpe_prepare_get(
+    client: Any,
+    path: str,
+    *,
+    page_query: str | None = None,
+    failure: RewriteFailure | None = None,
+) -> tuple[tuple[str, str, str], Any] | None:
+    """Choose the device's backend and preserve that choice for its functions."""
+    prefix, _, tail = path.partition("/PCIeDevices")
+    canonical = prefix + "/PCIeDevices"
+    unchanged = (path, canonical, canonical), None
+    system_id = child_id(prefix, "/redfish/v1/Systems")
+    if not system_id:
+        return unchanged
+    system = read_document(client, prefix, failure=failure)
+    if not system or system.get("Id") not in (None, system_id):
+        return unchanged
+    # Descendants such as Assembly share their device's route. Only a
+    # query on the collection itself can request a page of devices.
+    identifier, _, suffix = tail.removeprefix("/").partition("/")
+    device_path = f"{canonical}/{identifier}"
+    device_id = child_id(device_path, canonical)
+    if not device_id and tail.rstrip("/"):
+        return unchanged
+    functions = system.get("PCIeFunctions")
+    if (
+        suffix.partition("/")[0] == "PCIeFunctions"
+        and device_id
+        and isinstance(functions, list)
+        and any(
+            isinstance(link, dict)
+            and child_id(link.get("@odata.id"), device_path + "/PCIeFunctions")
+            for link in functions
+        )
+    ):
+        return unchanged
+    native = "PCIeDevices" in system and not promoted_collection(system, canonical)
+    if native:
+        forget_device_pages(client, canonical)
+    if native and (
+        not system["PCIeDevices"] or member_ids(system["PCIeDevices"], canonical)
+    ):
+        return unchanged
+    chassis = system_chassis(client, system, failure=failure)
+    if not chassis:
+        return unchanged
+    source = prefix + "/PCIDevices"
+    oem_route = (path.replace(canonical, source, 1), source, canonical)
+    cards = chassis + "/PCIeDevices"
+    chassis_route = (
+        _hpe_systems_pcie_backend_path(path, chassis),
+        cards,
+        canonical,
+    )
+    if native:
+        ids = chassis_link_ids(system, chassis)
+        if not ids:
+            return unchanged
+        if not device_id or device_id in ids:
+            return chassis_route, None
+        # The system may link only a subset of the chassis devices. Check
+        # the complete collection before treating another ID as an OEM row.
+        ids = collection_ids(client, cards, failure=failure)
+        if not ids:
+            return unchanged
+    elif page_query == "" and path == canonical:
+        # The controller can paginate even an unfiltered GET. Remember only
+        # the members of the page we return, never a discovery probe.
+        for route in (chassis_route, oem_route):
+            root = route[1]
+            response = client.get(root)
+            try:
+                body = response.dict if response.status == 200 else None
+                if root == cards and (
+                    response.status == 404
+                    or (
+                        isinstance(body, dict)
+                        and collection_ids(client, cards, body=body) == ()
+                    )
+                ):
+                    continue
+                if isinstance(body, dict) and (
+                    not complete_array(body, "Members") or "@odata.nextLink" in body
+                ):
+                    note_device_page(client, canonical, cards, root, body)
+                result = route, response
+                response = None
+                return result
+            finally:
+                release_rest_response(response)
+    else:
+        body, status = read_with_status(client, cards, failure=failure)
+        failed_list = None
+        if status == 404:
+            ids = ()
+            if device_id or page_query:
+                oem, oem_status = read_with_status(client, source, failure=failure)
+                if oem_status == 404:
+                    return _unresolved_get(
+                        client, chassis_route, oem_route, device_id, page_query, failure
+                    )
+                if oem is None or collection_ids(client, source, body=oem) is None:
+                    failed_list = source
+        else:
+            ids = collection_ids(client, cards, body=body) if body is not None else None
+            if ids is None:
+                failed_list = cards
+        if failed_list is None:
+            forget_device_pages(client, canonical)
+        elif device_id or page_query:
+            return _unresolved_get(
+                client,
+                chassis_route,
+                oem_route,
+                device_id,
+                page_query,
+                failure,
+                failed_list,
+            )
+    if ids == ():
+        return oem_route, None
+    if ids and device_id and device_id not in ids:
+        # A mixed-firmware OEM row and its functions share one public parent.
+        return (oem_route[0], f"{source}/{device_id}", device_path), None
+    return chassis_route, None
+
+
+def _local_page(query: str) -> slice | None:
+    """Only $skip and $top describe a slice. Continuations belong to the BMC."""
+    offsets: dict[str, int] = {}
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key not in ("$skip", "$top") or key in offsets:
+            return None
+        if not re.fullmatch(r"[0-9]{1,20}", value):
+            return None
+        offsets[key] = int(value)
+    skip = offsets.get("$skip", 0)
+    return slice(skip, skip + offsets["$top"] if "$top" in offsets else None)
+
+
+def _continued_page(
+    call: RewriteCall, page: slice, members: list[Any], link: Any
+) -> slice | None:
+    """Accept only numeric continuations immediately following the current rows."""
+    if not isinstance(link, str) or not members:
+        return None
+    path, _, query = link.partition("?")
+    if path and member_path(call.client, path) != call.from_prefix:
+        return None
+    following = _local_page(filter_page_query(query))
+    stop = page.start + len(members)
+    if following is None or following.start != stop:
+        return None
+    if page.stop is not None and stop > page.stop:
+        return None
+    # A controller may cap each response below the requested $top.
+    return slice(page.start, stop)
+
+
+def _oem_device_page(
+    call: RewriteCall, page: slice, body: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Group a complete OEM collection before applying public device offsets."""
+    continuations: dict[str, str] = {}
+    if body is not None and call.is_page:
+        source = call.from_prefix
+        page_id = body.get("@odata.id", source)
+        if member_path(call.client, page_id) != source:
+            return None
+        members = body.get("Members")
+        if (
+            "error" in body
+            or not isinstance(members, list)
+            or (
+                "@odata.type" in body
+                and not is_hpe_pci_type(body["@odata.type"], collection=True)
+            )
+        ):
+            return None
+        # A controller can cap or omit $top in its page ID. The offset
+        # identifies the page. Verify its width from the continuation and
+        # the ordered member IDs below, not the echoed query string.
+        returned = filter_page_query(page_id.partition("?")[2])
+        if returned:
+            reported = _local_page(returned)
+            if reported is None or reported.start != page.start:
+                return None
+        for key in ("Members@odata.nextLink", "@odata.nextLink"):
+            if key in body:
+                window = _continued_page(call, page, members, body[key])
+                if window is None:
+                    return None
+                page = window
+                continuations[key] = body[key]
+    if body is None or call.is_page:
+        # iLO can count just the returned rows. Even count == len(Members)
+        # does not prove this page contains every row of each group.
+        full = read_document(
+            call.client,
+            call.from_prefix,
+            failure=call.failure if body is None else None,
+        )
+        if (
+            full is None
+            or not complete_array(full, "Members")
+            or "@odata.nextLink" in full
+        ):
+            record_membership(call.client, call.to_prefix, ())
+            return None
+        if body is not None:
+            rows = full.get("Members")
+            members = body.get("Members")
+            if not isinstance(rows, list) or not isinstance(members, list):
+                return None
+            count = body.get("Members@odata.count", len(rows))
+            # Page links may add annotations or a trailing slash. Compare
+            # the same ordered local child IDs used for grouping.
+            identities = member_ids(rows, call.from_prefix)
+            if (
+                type(count) is not int
+                or count not in (len(members), len(rows))
+                or identities is None
+                or member_ids(members, call.from_prefix)
+                not in (identities, identities[page])
+            ):
+                return None
+        body = full
+    groups = get_hpe_pcidevice_grouping(call.client, call.from_prefix, body=body)
+    if groups is None:
+        return None
+    # Keep the original order and annotations if no rows need collapsing.
+    # A missing function number doesn't invalidate the device membership.
+    if len(groups) < len(body["Members"]):
+        body = {**body, "Members": [{"@odata.id": d.canonical} for d in groups]}
+    normalized = _normalize_device_collection(call, body)
+    normalized["Members"] = normalized["Members"][page]
+    if continuations and page.stop < len(groups):
+        normalized.update(continuations)
+    return normalized
+
+
+def _advertised_origin(
+    call: RewriteCall, source: str, device_id: str, public: str
+) -> FetchOriginal | None:
+    """A native link is sufficient even when the OEM list cannot be grouped."""
+    row_path = f"{source}/{device_id}"
+    row, _ = read_with_status(
+        call.client, row_path, member=public, failure=call.failure
+    )
+    if (
+        row
+        and _valid_oem_card(row, device_id)
+        and _native_function_parent(row, public, row_path) == public
+    ):
+        return FETCH_ORIGINAL
+    return None
 
 
 def _hpe_on_backend_error(
     call: RewriteCall, status: int
-) -> Optional[tuple[Dict[str, Any], int]]:
-    """When backend returns non-200 and path is PCIeFunctions, synthesize collection or function.
-
-    Uses get_hpe_pcidevice_grouping so multi-function devices (same bus/device)
-    produce N PCIeFunctions, each built from the corresponding backend PCIDevice.
-    """
-    client, path = call.client, call.path
-    from_prefix, to_prefix = call.from_prefix, call.to_prefix
-    if "/PCIeDevices/" not in path or "/PCIeFunctions" not in path:
+) -> tuple[Dict[str, Any], int] | FetchOriginal | None:
+    """Only a verified OEM collection can supply missing synthetic resources."""
+    if status != 404:
         return None
-    path_parts = path.rstrip("/").split("/")
-    try:
-        pcie_dev_idx = path_parts.index("PCIeDevices")
-        if pcie_dev_idx + 1 >= len(path_parts):
+    page = _local_page(call.page_query)
+    path = call.path.rstrip("/")
+    if (
+        call.is_page
+        and path == call.to_prefix
+        and call.from_prefix.endswith("/PCIDevices")
+    ):
+        if page is None:
             return None
-        device_id = path_parts[pcie_dev_idx + 1]
-        device_odata_id = f"{to_prefix.rstrip('/')}/{device_id}"
-        collection_path = from_prefix.rstrip("/")
-        grouping = get_hpe_pcidevice_grouping(client, collection_path)
-        backend_ids = grouping.get(device_id, [device_id])
-        # Request for single function: .../PCIeFunctions/{n}
-        if path_parts[-2] == "PCIeFunctions" and path_parts[-1] != "PCIeFunctions":
-            func_idx_str = path_parts[-1]
-            try:
-                func_idx = int(func_idx_str)
-            except ValueError:
-                return None
-            if func_idx < 1 or func_idx > len(backend_ids):
-                return None
-            bid = backend_ids[func_idx - 1]
-            dev_body = redfish_get_json(client, f"{collection_path}/{bid}")
-            if not dev_body:
-                return None
-            func_odata_id = f"{device_odata_id}/PCIeFunctions/{func_idx}"
-            body = build_synthetic_pcie_function_from_pcidevice(
-                dev_body,
-                func_odata_id,
-                device_odata_id,
-                function_index=func_idx,
-            )
-            return (body, 200)
-        # Request for collection: .../PCIeFunctions
-        member_ids = [
-            f"{device_odata_id}/PCIeFunctions/{i}"
-            for i in range(1, len(backend_ids) + 1)
-        ]
-        coll_odata_id = f"{device_odata_id}/PCIeFunctions"
-        body = build_synthetic_pcie_function_collection(coll_odata_id, member_ids)
-        return (body, 200)
-    except (ValueError, IndexError, Exception):
+        devices = _oem_device_page(call, page)
+        return (devices, 200) if devices is not None else None
+    device_path, separator, suffix = path.partition("/PCIeFunctions")
+    single_row = device_path == call.to_prefix
+    source = call.from_prefix.rsplit("/", 1)[0] if single_row else call.from_prefix
+    target = call.to_prefix.rsplit("/", 1)[0] if single_row else call.to_prefix
+    device_id = child_id(device_path, target)
+    if (
+        not source.endswith("/PCIDevices")
+        or not separator
+        or not device_id
+        or (suffix and not child_id(path, device_path + "/PCIeFunctions"))
+    ):
         return None
+    if page is None or (suffix and call.is_page):
+        # Only the controller can interpret its cursor.
+        return _advertised_origin(call, source, device_id, device_path)
+    if call.is_page:
+        # A missing query URL alone doesn't establish a missing collection.
+        missing: dict[str, Any] = {}
+        unpaged = read_document(
+            call.client, call.backend_path, missing=missing, failure=call.failure
+        )
+        if unpaged is not missing:
+            return None
+    membership, list_status = read_with_status(
+        call.client, source, failure=call.failure
+    )
+    if membership is None and list_status != 404:
+        return None
+    # A controller can serve only paged lists. The row may still identify
+    # its native functions, but there is no basis for synthetic ordinals.
+    if (
+        membership is None
+        or not complete_array(membership, "Members")
+        or "@odata.nextLink" in membership
+    ):
+        if not single_row:
+            record_membership(call.client, target, ())
+        return _advertised_origin(call, source, device_id, device_path)
+    grouping = get_hpe_pcidevice_grouping(
+        call.client,
+        source,
+        body=membership,
+        single_row=device_id if single_row else None,
+        required_row=device_id,
+        failure=call.failure,
+    )
+    if any(d.source == device_path for d in grouping or ()):
+        return FETCH_ORIGINAL
+    if suffix and not re.fullmatch(r"/[1-9][0-9]*", suffix):
+        return None
+    # A legacy secondary record still navigates to its canonical group.
+    device = next(
+        (d for d in grouping or () if d.records and device_id in d.records), None
+    )
+    if device is None:
+        return None
+    members = device.synthetic_members()
+    collection = device.canonical + "/PCIeFunctions"
+    if not suffix:
+        result = build_synthetic_pcie_function_collection(collection, list(members))
+        result["Members"] = result["Members"][page]
+        return result, 200
+    path = collection + suffix
+    dev = members.get(path)
+    if dev is None:
+        return None
+    return build_synthetic_pcie_function_from_pcidevice(
+        dev, path, device.canonical, function_index=int(suffix[1:])
+    ), 200
 
 
 def _evaluate_hpe_systems_pcie_device(
-    body: Dict[str, Any], client: Any
+    body: Dict[str, Any], client: Any, *, single_row: bool = False
 ) -> Dict[str, Any]:
     """Apply the HPE Systems PCIeDevice field map.
 
-    The client path is a rewrite of Chassis/PCIeDevices, so it is not a backend
-    resource the proxy can classify. This module owns that normalization.
+    Chassis and OEM devices can share a public Systems path that iLO does
+    not serve. Normalize the resolved response without probing that path.
     """
     ctx = NormalizationContext(
         data=body,
         client=client,
+        prefetched={"single_row": single_row},
         logger=logging.getLogger(__name__),
         vendor="HPE",
     )
     return normalize_resource(HpeSystemsPCIeDeviceNormalizer(), ctx)
 
 
+def _normalize_device_collection(
+    call: RewriteCall, body: dict[str, Any]
+) -> dict[str, Any]:
+    ctx = NormalizationContext(
+        data=body,
+        client=call.client,
+        logger=_log,
+        vendor="HPE",
+        resource_path=call.path,
+    )
+    return evaluate(COLLECTION_MAPPING, ctx)
+
+
 def _hpe_after_200_merge(call: RewriteCall, body: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge Chassis PCIeDevice with Systems/PCIDevices when backend is Chassis (single device)."""
+    """Check a member's identity before merging or rewriting any device links."""
     client, path, backend_path = call.client, call.path, call.backend_path
     to_prefix = call.to_prefix
     path_parts = [part for part in path.split("/") if part]
+    if len(path_parts) >= 2 and path_parts[-2] in ("PCIeDevices", "PCIeFunctions"):
+        # A controller returning a sibling at this URL must not let the
+        # proxy publish that device or function under the requested ID.
+        uri = member_path(client, body.get("@odata.id", backend_path))
+        if uri not in (backend_path.rstrip("/"), path.rstrip("/")) or (
+            body.get("Id") is not None and str(body["Id"]) != path_parts[-1]
+        ):
+            raise InvalidRewriteResponse("HPE returned a different PCIe member")
+        body = {**body, "@odata.id": path.rstrip("/")}
     if path_parts and path_parts[-1] in ("PCIeDevices", "PCIDevices"):
-        ctx = NormalizationContext(
-            data=body if isinstance(body, dict) else {},
-            client=client,
-            logger=logging.getLogger(__name__),
-            vendor="HPE",
-            resource_path=path,
-        )
-        return evaluate(COLLECTION_MAPPING, ctx)
+        if (
+            not call.is_page
+            and collection_ids(client, call.from_prefix, body=body) is not None
+        ):
+            forget_device_pages(client, to_prefix)
+        complete = complete_array(body, "Members") and "@odata.nextLink" not in body
+        if call.from_prefix.endswith("/PCIDevices"):
+            page = _local_page(call.page_query)
+            if page is not None:
+                devices = _oem_device_page(call, page, body)
+                if devices is not None:
+                    return devices
+                if not call.is_page:
+                    complete = False
+        normalized = _normalize_device_collection(call, body)
+        if not complete or (call.is_page and "Members@odata.count" not in body):
+            # The base mapping counts only this page. Preserve upstream
+            # pagination rather than manufacturing a complete grouped total.
+            count = body.get("Members@odata.count")
+            members = body.get("Members")
+            if (
+                type(count) is int
+                and isinstance(members, list)
+                and count > len(members)
+            ):
+                normalized["Members@odata.count"] = count
+            else:
+                normalized.pop("Members@odata.count", None)
+            for key in ("Members@odata.nextLink", "@odata.nextLink"):
+                if key in body:
+                    normalized[key] = body[key]
+        return normalized
     parts = backend_path.rstrip("/").split("/")
-    if len(parts) != 7 or parts[5] != "PCIeDevices":
+    if len(parts) != 7:
         return body
-    if not _CHASSIS_PCIE_RE.search(backend_path):
+    if parts[5] == "PCIDevices":
+        return _evaluate_hpe_systems_pcie_device(
+            body, client, single_row=path.rstrip("/") == call.to_prefix
+        )
+    if parts[5] != "PCIeDevices" or not _CHASSIS_PCIE_RE.search(backend_path):
         return body
     system_base = to_prefix[: -len("/PCIeDevices")]
     merged = merge_chassis_pcie_device_with_systems(
@@ -862,20 +1419,14 @@ def _hpe_after_200_merge(call: RewriteCall, body: Dict[str, Any]) -> Dict[str, A
 
 
 def _hpe_should_normalize_single(path: str, backend_path: str) -> bool:
-    """True when the proxy should run the registered single-resource normalizer.
-
-    A Chassis PCIeDevice served at Systems/PCIeDevices is normalized in
-    ``_hpe_after_200_merge``. Asking the proxy to normalize that client path
-    looks up a URL the BMC does not have.
-    """
+    """Only a native Systems device still needs the proxy's registered normalizer."""
     parts = backend_path.rstrip("/").split("/")
-    if len(parts) != 7:
-        return False
-    if parts[5] == "PCIeDevices":
-        return False
-    if parts[5] == "PCIDevices":
-        return path.count("PCIeDevices") >= 1 and "/PCIeFunctions" not in path
-    return False
+    return (
+        len(parts) == 7
+        and parts[3] == "Systems"
+        and parts[5] == "PCIeDevices"
+        and path == backend_path
+    )
 
 
 register_request_rewrite(
@@ -885,8 +1436,11 @@ register_request_rewrite(
         get_backend_path=_hpe_systems_pcie_backend_path,
         get_response_rewrite=_hpe_systems_pcie_response_rewrite,
         resolve_backend=_hpe_resolve_backend,
+        prepare_get=_hpe_prepare_get,
         on_backend_error=_hpe_on_backend_error,
         after_200_merge=_hpe_after_200_merge,
         should_normalize_single=_hpe_should_normalize_single,
+        allow_fallback=False,
+        forward_page_query=True,
     )
 )

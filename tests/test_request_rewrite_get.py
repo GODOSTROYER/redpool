@@ -79,6 +79,114 @@ def _get(path, client):
     return body, status, norm, headers
 
 
+@pytest.mark.parametrize(
+    "suffix", ["PCIeDevices", "1/PCIeDevicesSummary", "1/Processors/PCIeDevices"]
+)
+def test_hpe_pcie_rewrite_ignores_unrelated_system_paths(suffix):
+    path = "/redfish/v1/Systems/" + suffix
+    assert request_rewrites.get_request_rewrite("HPE", path) is None
+
+
+@pytest.mark.parametrize("suffix", ["/", "/1/PCIeFunctions/1/"])
+def test_hpe_pcie_rewrite_matches_collection_and_children_with_slash(suffix):
+    path = "/redfish/v1/Systems/1/PCIeDevices" + suffix
+    backend, *_ = request_rewrites.get_request_rewrite("HPE", path)
+    assert backend == "/redfish/v1/Chassis/1/PCIeDevices" + suffix
+
+
+def test_hpe_processor_named_pcie_devices_uses_processor_normalizer():
+    path = "/redfish/v1/Systems/1/Processors/PCIeDevices"
+    body, status, _, _ = _get(path, _hpe_client([]))
+    assert status == 200
+    assert body["@odata.type"].startswith("#Processor.")
+    assert body["Name"] == "Dev1"
+
+
+@pytest.mark.parametrize("status", [200, 403, 404, 503])
+def test_hpe_unpaged_discovery_releases_each_response_once(status):
+    client = _hpe_client([])
+    system = _response({"Links": {"Chassis": [{"@odata.id": "/redfish/v1/Chassis/1"}]}})
+    cards = _response(
+        {"Members": []} if status == 200 else {"error": "unavailable"},
+        {"Retry-After": "7"},
+        status=status,
+    )
+    oem = _response({"Members": []}, {"ETag": 'W/"oem"'})
+    client.get.side_effect = [system, cards, oem]
+    body, code, _, headers = _get("/redfish/v1/Systems/1/PCIeDevices", client)
+    system._http_response.raw.release_conn.assert_called_once_with()
+    cards._http_response.raw.release_conn.assert_called_once_with()
+    if status in (200, 404):
+        assert code == 200 and body["Members"] == [] and headers["ETag"] == 'W/"oem"'
+        oem._http_response.raw.release_conn.assert_called_once_with()
+    else:
+        assert code == status and body == cards.dict and headers["Retry-After"] == "7"
+        assert client.get.call_count == 2
+
+
+def test_pcie_auth_retry_repeats_discovery_and_preserves_page(monkeypatch):
+    public = "/redfish/v1/Systems/1/PCIeDevices/1/PCIeFunctions"
+    backend = "/redfish/v1/Chassis/1/PCIeDevices/1/PCIeFunctions"
+    page = "?%24skiptoken=a%2Bb%3D"
+    expired = _hpe_client([])
+    expired.get.side_effect = None
+    expired.get.return_value = _response({"error": {"code": "Expired"}})
+    expired.get.return_value.status = 401
+    seen = []
+    fresh = _hpe_client(seen)
+    proxy = RedfishProxy()
+    monkeypatch.setattr(proxy, "_drop_client", lambda *_: None)
+    monkeypatch.setattr(proxy, "_get_or_create_backend_client", lambda *_: fresh)
+    body, _, status, _, headers = proxy.proxy_request(
+        public + page + "&$select=Name",
+        headers={"X-Auth-Token": "test"},
+        backend_client=expired,
+        server_metadata=HPE,
+    )
+    assert status == 200 and headers["ETag"] == 'W/"abc"'
+    assert body == {"@odata.id": public, "Name": "Dev1"}
+    assert [p for p in seen if "PCIeFunctions" in p] == [backend + page]
+
+
+@pytest.mark.parametrize("oem", [False, True])
+@pytest.mark.parametrize("status", [401, 403, 404, 503, 504])
+def test_pcie_function_route_preserves_upstream_failure(oem, status):
+    seen = []
+    client = _hpe_client(seen)
+    serve = client.get.side_effect
+    public = "/redfish/v1/Systems/1/PCIeDevices/1/PCIeFunctions"
+    chassis = "/redfish/v1/Chassis/1/PCIeDevices"
+    backend = "/redfish/v1/Systems/1/PCIDevices" if oem else chassis
+    # Only an unpaged 404 may trigger synthetic members or another route.
+    page = "%24skiptoken=a%2Bb%3D" if status == 404 else ""
+    resource = backend + "/1/PCIeFunctions" + ("?" + page if page else "")
+    error = {"error": {"code": "UpstreamFailure"}}
+
+    def get(path):
+        if oem and path == chassis:
+            return _response({"Members": []})
+        if path != resource:
+            return serve(path)
+        seen.append(path)
+        if status == 504:
+            raise requests.Timeout()
+        response = _response(error, {"Retry-After": "15"})
+        response.status = status
+        return response
+
+    client.get.side_effect = get
+    query = "?$select=Members" + ("&" + page if page else "")
+    body, code, norm, headers = _get(public + query, client)
+    assert code == status
+    assert [p for p in seen if "/PCIeFunctions" in p] == [resource]
+    if status == 504:
+        assert norm == "error"
+    else:
+        assert norm == "passthrough"
+        assert body == error
+        assert headers["Retry-After"] == "15"
+
+
 def test_select_on_rewritten_collection_matches_unfiltered_document():
     full, _, _, _ = _get("/redfish/v1/Systems/1/PCIeDevices", _hpe_client([]))
     seen: list = []

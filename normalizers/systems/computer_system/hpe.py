@@ -17,34 +17,39 @@ import copy
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs
 
-from redpool.redfish_client import redfish_get_json
-
-from ..._shared.system_chassis import chassis_from_system_body
-from ...optional import OMIT
+from ...optional import OMIT, optional
+from ...request_rewrites import filter_page_query, sdk_page_query
 from ...system_expanders import register_system_response_expander
-from ...types import NormalizationContext
+from ...types import NormalizationContext, PrefetchRedfishClient
 from ...url_rewrites import rewrite_odata_id
+from ..pci_devices._hpe_membership import (
+    Device,
+    chassis_device_ids,
+    chassis_link_ids,
+    child_id,
+    collection_ids,
+    complete_array,
+    member_ids,
+    oem_collection_path,
+    promoted_collection,
+    read_document,
+    read_with_status,
+    system_chassis,
+)
+from ..pci_devices.hpe import get_hpe_pcidevice_grouping
 from .base import BaseComputerSystemNormalizer
 
 
-def _hpe_pcie_devices(ctx: NormalizationContext) -> Dict[str, Any] | List[Any]:
+def _hpe_pcie_devices(system: dict[str, Any]) -> Dict[str, Any] | List[Any] | None:
     """Return PCIeDevices link, promoting HPE OEM PCIDevices when present."""
-    standard = ctx.data.get("PCIeDevices")
-    if isinstance(standard, dict) and standard.get("@odata.id"):
-        return standard
-    if isinstance(standard, list) and standard:
-        return standard
+    standard = system.get("PCIeDevices")
+    if "PCIeDevices" in system:
+        return standard if isinstance(standard, (dict, list)) else None
 
-    hpe_links = (ctx.data.get("Oem") or {}).get("Hpe", {}).get("Links", {})
-    pci_devices = hpe_links.get("PCIDevices")
-    if isinstance(pci_devices, list) and pci_devices:
-        first = pci_devices[0]
-        if isinstance(first, dict) and first.get("@odata.id"):
-            return [{"@odata.id": rewrite_odata_id(first["@odata.id"])}]
-    if isinstance(pci_devices, dict) and pci_devices.get("@odata.id"):
-        return [{"@odata.id": rewrite_odata_id(pci_devices["@odata.id"])}]
-
-    return standard if standard is not None else []
+    path = oem_collection_path(system)
+    if path:
+        return [{"@odata.id": rewrite_odata_id(path)}]
+    return None
 
 
 def _hpe_system_oem(ctx: NormalizationContext) -> Dict[str, Any]:
@@ -59,7 +64,9 @@ def _hpe_system_oem(ctx: NormalizationContext) -> Dict[str, Any]:
     rp: Dict[str, Any] = (
         dict(oem.get("Redpool") or {}) if isinstance(oem.get("Redpool"), dict) else {}
     )
-    hpe = oem.get("Hpe") if isinstance(oem.get("Hpe"), dict) else {}
+    hpe = oem.get("Hpe")
+    if not isinstance(hpe, dict):
+        hpe = {}
     pca = hpe.get("PCAPartNumber")
     if isinstance(pca, str) and pca.strip():
         rp["PCAPartNumber"] = pca.strip()
@@ -108,6 +115,14 @@ def _hpe_memory_summary(ctx: NormalizationContext) -> Dict[str, Any]:
     return out
 
 
+class _UnreportedLinks(list[Any]):
+    """An empty JSON array for field-map callers, with no native membership evidence."""
+
+
+def _links_or_placeholder(value: Any) -> Any:
+    return _UnreportedLinks() if value is None else value
+
+
 class HPEComputerSystemNormalizer(BaseComputerSystemNormalizer):
     """ComputerSystem normalizer for HPE; promotes PCIDevices from Oem to top-level."""
 
@@ -115,7 +130,19 @@ class HPEComputerSystemNormalizer(BaseComputerSystemNormalizer):
         base = super().field_map()
         return {
             **base,
-            "PCIeDevices": _hpe_pcie_devices,
+            # An omitted device array may need recovery after projection.
+            # Keep [] intact until we can check for a same-system OEM link.
+            "PCIeDevices": lambda ctx: _links_or_placeholder(
+                _hpe_pcie_devices(ctx.data)
+            ),
+            "PCIeDevices@odata.count": optional("PCIeDevices@odata.count"),
+            "PCIeDevices@odata.nextLink": optional("PCIeDevices@odata.nextLink"),
+            # Preserve the distinction between native [] and unknown until expansion.
+            "PCIeFunctions": lambda ctx: _links_or_placeholder(
+                ctx.data.get("PCIeFunctions")
+            ),
+            "PCIeFunctions@odata.count": optional("PCIeFunctions@odata.count"),
+            "PCIeFunctions@odata.nextLink": optional("PCIeFunctions@odata.nextLink"),
             "HostWatchdogTimer": lambda _ctx: OMIT,
             "MemorySummary": _hpe_memory_summary,
             "Oem": _hpe_system_oem,
@@ -128,140 +155,129 @@ class HPEComputerSystemNormalizer(BaseComputerSystemNormalizer):
 
 
 def _expand_hpe_system_pcie_devices(
-    data: Dict[str, Any],
-    path: str,
-    client: Any,
-) -> Dict[str, Any]:
-    """Expand PCIeDevices for HPE systems.
+    data: dict[str, Any], path: str, client: PrefetchRedfishClient
+) -> tuple[dict[str, Any], tuple[Device, ...] | None]:
+    """Keep each canonical link paired with the source that established it."""
+    links = data.get("PCIeDevices")
+    if not complete_array(data, "PCIeDevices"):
+        return data, None
+    canonical = path + "/PCIeDevices"
+    ids = member_ids(links, canonical)
+    if ids:
+        return data, tuple(Device(f"{canonical}/{i}", f"{canonical}/{i}") for i in ids)
 
-    Preferred source is the system's Chassis PCIeDevices so that we get full PCIeDevice
-    resources. When that collection is missing or empty (some HPE models),
-    fall back to Systems/1/PCIDevices but expose the canonical
-    Systems/1/PCIeDevices/{id} URIs so generic Redfish clients can follow them.
-    """
-    pcie_devices = data.get("PCIeDevices")
-    if not isinstance(pcie_devices, list) or len(pcie_devices) != 1:
-        return data
-    link = pcie_devices[0]
-    if not isinstance(link, dict):
-        return data
-    odata_id = (link.get("@odata.id") or "").strip()
-    if not odata_id.endswith("/PCIeDevices"):
-        return data
-    if "/Systems/" not in path or path.rstrip("/").count("/") < 3:
-        return data
-    system_base = odata_id[: -len("/PCIeDevices")]
-    chassis = chassis_from_system_body(data) or "/redfish/v1/Chassis/1"
-    chassis_prefix = f"{chassis}/PCIeDevices"
-    systems_prefix = f"{system_base}/PCIeDevices"
-    chassis_coll = redfish_get_json(client, chassis_prefix)
-
-    chassis_links: list[Dict[str, Any]] = []
-    if chassis_coll:
-        coll = chassis_coll
-        for m in coll.get("Members") or []:
-            odata = (m.get("@odata.id") or "").strip() if isinstance(m, dict) else ""
-            if odata:
-                chassis_links.append(
-                    {"@odata.id": odata.replace(chassis_prefix, systems_prefix)}
-                )
-
-    if chassis_links:
-        data = dict(data)
-        data["PCIeDevices"] = chassis_links
-        return data
-
-    # Fallback: Chassis PCIeDevices missing, empty, or members lack @odata.id
-    # (some iLO firmware returns blank @odata.id).  Use Systems/PCIDevices instead.
-    pcidev_path = system_base.rstrip("/") + "/PCIDevices"
-    pcidev_coll = redfish_get_json(client, pcidev_path)
-    members: list[Dict[str, Any]] = []
-    if pcidev_coll:
-        members = pcidev_coll.get("Members") or []
-
-    if not members:
-        return data
-
-    data = dict(data)
-    # Group backend PCIDevices by physical device so multi-function cards
-    # appear as a single PCIeDevice (the collector sees function_count > 1).
-    from normalizers.systems.pci_devices.hpe import get_hpe_pcidevice_grouping
-
-    pcidev_path = system_base.rstrip("/") + "/PCIDevices"
-    grouping = get_hpe_pcidevice_grouping(client, pcidev_path)
-    if grouping:
-        pcie_links = [
-            {"@odata.id": f"{systems_prefix}/{gid}"}
-            for gid in sorted(
-                grouping, key=lambda i: (int(i) if i.isdigit() else 999, i)
-            )
-        ]
+    promoted = promoted_collection(data, canonical)
+    if not promoted and not links:
+        return data, None
+    chassis = system_chassis(client, data)
+    if not chassis:
+        return data, None
+    source = chassis + "/PCIeDevices"
+    members = (
+        chassis_device_ids(client, source)
+        if promoted
+        else chassis_link_ids(data, chassis)
+    )
+    if members is None:
+        return data, None
+    devices: tuple[Device, ...] | None
+    if members:
+        devices = tuple(Device(f"{canonical}/{i}", f"{source}/{i}") for i in members)
     else:
-        pcie_links = []
-        for m in members:
-            if not isinstance(m, dict):
-                continue
-            member_id = (m.get("@odata.id") or "").rstrip("/").split("/")[-1]
-            if member_id:
-                pcie_links.append({"@odata.id": f"{systems_prefix}/{member_id}"})
-    if not pcie_links:
+        devices = get_hpe_pcidevice_grouping(client, path + "/PCIDevices")
+        if devices is None:
+            return data, None
+    expanded = [{"@odata.id": d.canonical} for d in devices]
+    out = {**data, "PCIeDevices": expanded}
+    if any(d.records is None for d in devices):
+        out.pop("PCIeDevices@odata.count", None)
+        return out, None
+    if "PCIeDevices@odata.count" in data:
+        out["PCIeDevices@odata.count"] = len(expanded)
+    return out, devices
+
+
+_DEVICE_FIELDS = (
+    "PCIeDevices",
+    "PCIeDevices@odata.count",
+    "PCIeDevices@odata.nextLink",
+)
+_FUNCTION_FIELDS = (
+    "PCIeFunctions",
+    "PCIeFunctions@odata.count",
+    "PCIeFunctions@odata.nextLink",
+)
+
+
+def _native_cursor(uri: str) -> str:
+    return sdk_page_query(filter_page_query(uri.partition("?")[2]))
+
+
+def _recover_projection(
+    out: dict[str, Any],
+    system: dict[str, Any],
+    fields: tuple[str, ...],
+    selected: set[str],
+) -> None:
+    """Fill selected native fields only if both reads describe the same page."""
+    for key in fields:
+        if key in out and (key not in system or out[key] != system[key]):
+            return
+    for key in fields:
+        if key in selected and key not in out and key in system:
+            out[key] = system[key]
+
+
+def _native_system_page(
+    data: dict[str, Any],
+    path: str,
+    page: str,
+    client: PrefetchRedfishClient,
+    selected: set[str],
+) -> dict[str, Any]:
+    """Recover missing native arrays on this page only. Never restart discovery."""
+    fields = (*_DEVICE_FIELDS, *_FUNCTION_FIELDS)
+    missing = selected.intersection(fields) - data.keys()
+    # A missing nextLink alone is normal on the final page.
+    if all(key.endswith("@odata.nextLink") for key in missing):
         return data
-    data["PCIeDevices"] = pcie_links
-    return data
+    url = f"{path}?{page}" if page else path
+    system, _ = read_with_status(client, url, member=path)
+    if not system or system.get("Id") not in (None, path.rsplit("/", 1)[1]):
+        return data
+    if _native_cursor(system.get("@odata.id", "")) not in ("", page):
+        return data
+    for key in ("PCIeDevices@odata.nextLink", "PCIeFunctions@odata.nextLink"):
+        link = system.get(key)
+        if (
+            page
+            and key in selected
+            and isinstance(link, str)
+            and _native_cursor(link) == page
+        ):
+            # The controller ignored the cursor and returned the same page.
+            return data
+    out = data.copy()
+    _recover_projection(out, system, fields, selected)
+    return out
 
 
 def _enrich_hpe_system_pcie_functions(
-    data: Dict[str, Any],
-    path: str,
-    client: Any,
-    *,
-    proxy_request: Optional[Any] = None,
-    backend_client: Optional[Any] = None,
-    server_metadata: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Populate ComputerSystem.PCIeFunctions from each PCIeDevice's PCIeFunctions collection."""
-    if "/Systems/" not in path:
-        return data
-    suffix = path.rstrip("/").split("/Systems/")[-1]
-    if "/" in suffix:
-        return data
-    pcie_devices = data.get("PCIeDevices")
-    if not isinstance(pcie_devices, list) or len(pcie_devices) == 0:
-        return data
-    all_links: List[Dict[str, str]] = []
-    for item in pcie_devices:
-        if not isinstance(item, dict):
+    data: dict[str, Any], devices: tuple[Device, ...], client: PrefetchRedfishClient
+) -> dict[str, Any]:
+    """Publish an aggregate only after every device has complete membership."""
+    links: list[dict[str, str]] = []
+    for device in devices:
+        if device.records:
+            links.extend({"@odata.id": path} for path in device.synthetic_members())
             continue
-        odata_id = (item.get("@odata.id") or "").rstrip("/")
-        if not odata_id:
-            continue
-        pcie_functions_path = odata_id + "/PCIeFunctions"
-        coll: Optional[Dict[str, Any]] = None
-        if (
-            proxy_request is not None
-            and backend_client is not None
-            and server_metadata is not None
-        ):
-            coll, _, status, *_ = proxy_request(
-                path=pcie_functions_path,
-                method="GET",
-                backend_client=backend_client,
-                server_metadata=server_metadata,
-            )
-            if status != 200:
-                coll = None
-        else:
-            coll = redfish_get_json(client, pcie_functions_path)
-        if isinstance(coll, dict):
-            for m in coll.get("Members") or []:
-                if isinstance(m, dict) and m.get("@odata.id"):
-                    all_links.append({"@odata.id": m["@odata.id"]})
-    if not all_links:
-        return data
-    out = dict(data)
-    out["PCIeFunctions"] = all_links
-    out["PCIeFunctions@odata.count"] = len(all_links)
-    return out
+        ids = collection_ids(client, device.source + "/PCIeFunctions")
+        if ids is None:
+            return data
+        links.extend(
+            {"@odata.id": f"{device.canonical}/PCIeFunctions/{i}"} for i in ids
+        )
+    return {**data, "PCIeFunctions": links, "PCIeFunctions@odata.count": len(links)}
 
 
 def expand_system_response_hpe(
@@ -276,32 +292,130 @@ def expand_system_response_hpe(
     """HPE system response expander: expand PCIeDevices from Chassis, then enrich PCIeFunctions."""
     # A slash in a $select property path does not identify a child resource.
     path, _, query = path.partition("?")
-    data = _expand_hpe_system_pcie_devices(data, path, client)
-    # The proxy projects the system before expansion. Avoid one collection
-    # lookup per device when the client did not request function data.
-    # Match the top-level property names used by redpool.proxy._apply_select
-    # for comma-separated paths and repeated $select parameters.
-    if query:
-        values = parse_qs(query).get("$select", [])
-        selected = {
-            key.split("/", 1)[0].strip()
-            for value in values
-            for key in value.split(",")
-            if key.strip()
-        }
-        if selected and selected.isdisjoint(
-            {"*", "PCIeFunctions", "PCIeFunctions@odata.count"}
+    path = path.rstrip("/")
+    system_id = child_id(path, "/redfish/v1/Systems")
+    if not system_id:
+        return data
+    page = sdk_page_query(filter_page_query(query))
+    # Match the proxy's top-level projection for repeated, comma-separated
+    # and nested property paths. Leave unrelated projections untouched.
+    selected = {
+        key.split("/", 1)[0].strip()
+        for value in parse_qs(query).get("$select", [])
+        for key in value.split(",")
+        if key.strip()
+    }
+    if selected and selected.isdisjoint((*_DEVICE_FIELDS, *_FUNCTION_FIELDS)):
+        if "*" not in selected or "PCIeDevices" not in data:
+            return data
+    # Keep the field-map order on full reads. A placeholder is not evidence
+    # of a native empty array and must not satisfy a projection or a page.
+    out = data.copy()
+    data = {k: v for k, v in data.items() if not isinstance(v, _UnreportedLinks)}
+    for key in ("PCIeDevices", "PCIeFunctions"):
+        if isinstance(out.get(key), _UnreportedLinks):
+            if selected or page:
+                del out[key]
+            else:
+                out[key] = []
+    uri = data.get("@odata.id", path)
+    if (
+        data.get("Id") not in (None, system_id)
+        or not isinstance(uri, str)
+        or uri.partition("?")[0] not in (path, path + "/")
+        or _native_cursor(uri) not in ("", page)
+    ):
+        return out
+    # As in the proxy's projection, a selected array includes the link to
+    # its next page, even when the array comes from a second system read.
+    for field in ("PCIeDevices", "PCIeFunctions"):
+        if field in selected:
+            selected.add(f"{field}@odata.nextLink")
+    # A first page may have no cursor of its own. Its nextLink still
+    # forbids reconstructing the array from a fresh device walk.
+    if proxy_request is not None and (
+        page or (selected and "PCIeDevices@odata.nextLink" in data)
+    ):
+        return _native_system_page(data, path, page, client, selected)
+    all_fields = not selected or "*" in selected
+    want_devices = all_fields or not selected.isdisjoint(_DEVICE_FIELDS)
+    # Native fields in the initial response always win, even if a subsequent
+    # read of the system omits them or describes a different membership.
+    native_functions = not data.keys().isdisjoint(_FUNCTION_FIELDS)
+    want_functions = (
+        all_fields or not selected.isdisjoint(_FUNCTION_FIELDS)
+    ) and not native_functions
+    # An iLO projection may return just the count or just the array even
+    # when both were requested. A missing nextLink alone is normal.
+    recover_functions = native_functions and any(
+        key in selected and key not in data for key in _FUNCTION_FIELDS[:2]
+    )
+    if not want_devices and not want_functions and not recover_functions:
+        return data
+
+    # The proxy projects before expansion. Recover omitted chassis, device
+    # and native membership evidence from the same scoped client. Copy only
+    # the requested PCIe fields back into the projected response.
+    source = data
+    if selected and proxy_request is not None:
+        links = data.get("PCIeDevices")
+        if links is not None and (
+            not complete_array(data, "PCIeDevices")
+            or (
+                not want_functions
+                and not recover_functions
+                and "PCIeDevices@odata.count" not in selected
+                and member_ids(links, path + "/PCIeDevices")
+            )
         ):
             return data
-    data = _enrich_hpe_system_pcie_functions(
-        data,
-        path,
-        client,
-        proxy_request=proxy_request,
-        backend_client=backend_client,
-        server_metadata=server_metadata,
-    )
-    return data
+        # A projection can hide pagination or native function membership.
+        # Recover it only if the full read agrees with the original device list.
+        system = read_document(client, path)
+        if not system or system.get("Id") not in (None, system_id):
+            return data
+        recovered = _hpe_pcie_devices(system)
+        if recovered is None and "PCIeDevices" in system:
+            return data
+        if links is not None and links != recovered:
+            return data
+        source = {**system, "PCIeDevices": recovered if recovered is not None else []}
+        count_key = "PCIeDevices@odata.count"
+        if count_key in data:
+            if count_key in system:
+                if system[count_key] != data[count_key]:
+                    return data
+            elif (
+                not complete_array(system, "PCIeDevices")
+                or len(system["PCIeDevices"]) != data[count_key]
+            ):
+                return data
+            source[count_key] = data[count_key]
+        if recover_functions:
+            _recover_projection(out, system, _FUNCTION_FIELDS, selected)
+
+    native = not source.keys().isdisjoint(_FUNCTION_FIELDS)
+    if want_devices or not native:
+        source, devices = _expand_hpe_system_pcie_devices(source, path, client)
+        if devices is not None and "PCIeDevices@odata.count" in selected:
+            source = {**source, "PCIeDevices@odata.count": len(devices)}
+        if want_functions and not native and devices is not None:
+            source = _enrich_hpe_system_pcie_functions(source, devices, client)
+    if want_devices:
+        out.pop("PCIeDevices@odata.count", None)
+        for key in _DEVICE_FIELDS:
+            if key in source and (all_fields or key in selected):
+                out[key] = source[key]
+        if all_fields or "PCIeDevices" in selected:
+            out.setdefault("PCIeDevices", [])
+    if want_functions:
+        for key in _FUNCTION_FIELDS:
+            if key in source and (all_fields or key in selected):
+                out[key] = source[key]
+        # The usual placeholder has no count, unlike verified empty membership.
+        if all_fields or "PCIeFunctions" in selected:
+            out.setdefault("PCIeFunctions", [])
+    return out
 
 
 # Register so the proxy can look up by vendor

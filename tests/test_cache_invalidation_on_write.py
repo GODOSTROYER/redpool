@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Asama Inc.
 
+import json
 import logging
+from urllib.parse import parse_qs
+
+import pytest
 
 from redpool.cache import InMemoryCache
+from redpool.proxy import RedfishProxy, ServerMetadata
 from redpool.redfish_client import CachedRedfishClient
 
 
@@ -11,6 +16,7 @@ class _Resp:
     def __init__(self, body):
         self.status = 200
         self.dict = body
+        self.text = json.dumps(body)
 
 
 class _Base:
@@ -136,7 +142,11 @@ class _ActionBmc(_Base):
         self.entries = 3
 
     def get(self, path, args=None, headers=None):
-        path = path.split("?", 1)[0]
+        self.calls.append(("get", path))
+        path, _, query = path.partition("?")
+        if path.rstrip("/") == "/redfish/v1/Systems" and "$expand" in parse_qs(query):
+            member = {"@odata.id": "/redfish/v1/Systems/1", "PowerState": self.power}
+            return _Resp({"@odata.id": "/redfish/v1/Systems", "Members": [member]})
         if path.endswith("/Entries"):
             return _Resp({"Members@odata.count": self.entries})
         return _Resp({"PowerState": self.power, "v": self.value})
@@ -177,6 +187,44 @@ def test_reset_action_invalidates_the_system_it_acts_on():
     assert c.get("/redfish/v1/Systems/1?$select=PowerState").dict["PowerState"] == "Off"
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "?$expand=*",
+        "?$select=Members&$expand=*",
+        "/?%24expand=*($levels=1)&$select=Members",
+    ],
+)
+def test_reset_refreshes_expanded_systems_across_scopes(query):
+    bmc, cache, writer = _action_client(scope="c:admin")
+    _, _, reader = _action_client(scope="anon", bmc=bmc, cache=cache)
+    proxy = RedfishProxy()
+    metadata = ServerMetadata(hostname="bmc", vendor="unknown")
+    path = "/redfish/v1/Systems" + query
+
+    def power(client):
+        body, _, status, norm, _ = proxy.proxy_request(
+            path, backend_client=client, server_metadata=metadata
+        )
+        assert status == 200 and norm == "normalized"
+        return body["Members"][0]["PowerState"]
+
+    assert power(writer) == power(reader) == "On"
+    assert power(reader) == "On"
+    assert bmc.calls.count(("get", path)) == 2
+
+    _, _, status, _, _ = proxy.proxy_request(
+        "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset",
+        method="POST",
+        body={"ResetType": "ForceOff"},
+        backend_client=writer,
+        server_metadata=metadata,
+    )
+    assert status == 200
+    assert power(writer) == power(reader) == "Off"
+    assert bmc.calls.count(("get", path)) == 4
+
+
 def test_clear_log_action_invalidates_the_log_entries_under_it():
     _, _, c = _action_client()
     entries = "/redfish/v1/Systems/1/LogServices/Sel/Entries"
@@ -190,23 +238,28 @@ def test_clear_log_action_invalidates_the_log_entries_under_it():
 def test_oem_action_invalidates_its_owner():
     bmc, _, c = _action_client()
     c.get("/redfish/v1/Managers/1")
+    c.get("/redfish/v1/Managers?$expand=*")
     bmc.value = "reset"
     c.post("/redfish/v1/Managers/1/Actions/Oem/DellManager.ResetToDefaults", body={})
     assert c.get("/redfish/v1/Managers/1").dict["v"] == "reset"
+    assert c.get("/redfish/v1/Managers?$expand=*").dict["v"] == "reset"
 
 
 def test_action_leaves_other_resources_cached():
     bmc, _, c = _action_client()
-    for path in (
+    paths = (
         "/redfish/v1/Systems/10",  # shares a prefix with Systems/1, not its subtree
         "/redfish/v1/Systems",
+        "/redfish/v1/Systems?$select=Members",
+        "/redfish/v1/Systems?note=$expand=*",
+        "/redfish/v1/Chassis?$expand=*",
         "/redfish/v1/Chassis/1",
-    ):
+    )
+    for path in paths:
         c.get(path)
 
     c.post("/redfish/v1/Systems/1/Actions/ComputerSystem.Reset", body={})
 
     bmc.value = "changed"
-    assert c.get("/redfish/v1/Systems/10").dict["v"] == "old"
-    assert c.get("/redfish/v1/Systems").dict["v"] == "old"
-    assert c.get("/redfish/v1/Chassis/1").dict["v"] == "old"
+    for path in paths:
+        assert c.get(path).dict["v"] == "old", path

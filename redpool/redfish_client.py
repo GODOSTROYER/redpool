@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import socket
 from typing import TYPE_CHECKING, Any, Dict
+from urllib.parse import parse_qs
 
 from redfish.rest.v1 import HttpClient, RestRequest, StaticRestResponse
 from requests.adapters import HTTPAdapter
@@ -186,23 +187,27 @@ class CachedRedfishClient(HttpClient):
         A Redfish action is posted to ``<resource>/Actions/<Action>``, but what it
         changes is ``<resource>`` and what sits under it: ``ComputerSystem.Reset``
         changes the system's ``PowerState``, and ``LogService.ClearLog`` empties the
-        log's ``Entries``. For an action, the owning resource and its subtree go too.
+        log's ``Entries``. An expanded parent collection can also embed the old
+        resource, while an unexpanded one contains only links.
         """
         resource = path.split("?", 1)[0].split("#", 1)[0].rstrip("/")
         parent = resource.rsplit("/", 1)[0]
         owner, is_action, _ = resource.partition("/Actions/")
+        collection = owner.rpartition("/")[0] if is_action else ""
         exact = {resource, parent} | ({owner} if is_action else set())
         prefix = f"response:{self._base_url}:"
         targets = tuple(f":{p}" for p in exact if p)
         subtree = f":{owner}/" if is_action and owner else None
 
         def stale(key: Any) -> bool:
-            # The path itself, or the path with a query string (?$select, ?$expand).
             if not (isinstance(key, str) and key.startswith(prefix)):
                 return False
-            if key.endswith(targets) or any(f"{t}?" in key for t in targets):
+            cached, _, query = key.partition("?")
+            if cached.endswith(targets) or (subtree and subtree in cached):
                 return True
-            return subtree is not None and subtree in key
+            if collection and cached.rstrip("/").endswith(f":{collection}"):
+                return "$expand" in parse_qs(query)
+            return False
 
         self.cache.delete_matching(stale)
 

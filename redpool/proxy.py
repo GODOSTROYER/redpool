@@ -31,9 +31,13 @@ from normalizers._shared.redpool_oem import stamp_redpool_oem_types
 from normalizers.pci_class_code import normalize_pcie_function_class_code_inplace
 from normalizers.service_root import product_names_bmc
 from normalizers.request_rewrites import (
+    FetchOriginal,
+    InvalidRewriteResponse,
     RewriteCall,
-    get_request_rewrite,
+    RewriteFailure,
+    match_request_rewrite,
     rewrite_response_body,
+    sdk_page_query,
 )
 from normalizers.system_expanders import get_system_response_expander
 from normalizers.url_rewrites import REVERSE_SEGMENT_REWRITES
@@ -148,7 +152,10 @@ def _project(body: Any, tree: dict[str, Any]) -> Any:
     result = {}
 
     for key, value in body.items():
-        if key.startswith("@odata."):
+        if key.startswith("@odata.") or (
+            key.endswith("@odata.nextLink")
+            and key.removesuffix("@odata.nextLink") in tree
+        ):
             result[key] = value
         elif key in tree:
             subtree = tree[key]
@@ -163,7 +170,7 @@ def _project(body: Any, tree: dict[str, Any]) -> Any:
 def _apply_select(body: Any, path: str) -> Any:
     """Honor ``$select`` by projecting selected properties recursively.
 
-    ``@odata.*`` annotations are always kept at each object level.
+    Keep ``@odata.*`` and the continuation link of each selected property.
     A body with no ``$select`` (or a non-dict body) is returned unchanged.
     """
     if not isinstance(body, dict) or "?" not in path:
@@ -1017,7 +1024,9 @@ class RedfishProxy:
         client_method, carries_body = _UPSTREAM_METHODS[verb]
         send = getattr(client, client_method)
         if verb == "GET":
-            response = send(path)
+            resource, separator, query = path.partition("?")
+            suffix = separator + sdk_page_query(query)
+            response = send(resource + suffix)
         else:
             # A write is never retried: the library retries on any exception,
             # including a read timeout after the BMC already acted.
@@ -1034,17 +1043,18 @@ class RedfishProxy:
         passthrough_headers = self._extract_passthrough_headers(response)
         response_body = self._upstream_body(response)
 
-        if response_status == 404 and method.upper() == "GET":
-            alt_path = path
+        if response_status == 404 and verb == "GET":
+            # A continuation value can contain a path of its own.
+            alt_path = resource
             for canon, orig in REVERSE_SEGMENT_REWRITES.items():
                 alt_path = alt_path.replace(f"/{canon}/", f"/{orig}/")
                 if alt_path.endswith(f"/{canon}"):
                     alt_path = alt_path[: -len(canon)] + orig
-            if alt_path != path:
+            if alt_path != resource:
                 self.logger.debug(
-                    "Retrying with vendor path %s (was %s)", alt_path, path
+                    "Retrying with vendor path %s (was %s)", alt_path, resource
                 )
-                alt_response = client.get(alt_path)
+                alt_response = client.get(alt_path + suffix)
                 alt_status = getattr(alt_response, "status", 0)
                 if alt_status == 200:
                     headers = self._extract_passthrough_headers(alt_response)
@@ -1258,7 +1268,9 @@ class RedfishProxy:
             base_url = redfish_endpoint.rstrip("/")
 
         metrics_target = _metrics_target_host(base_url)
-        path = path.rstrip("/") or path
+        # A trailing slash in a continuation token is part of its value.
+        if "?" not in path:
+            path = path.rstrip("/") or path
 
         with self._bmc_io_lock(base_url):
             result = self._proxy_request_locked(
@@ -1492,71 +1504,149 @@ class RedfishProxy:
                 )
 
             # Request rewrite: vendor rule provides backend path and optional hooks (no vendor logic here)
+            upstream = None
             if method.upper() == "GET":
-                # Rules, hooks and the normalizer see the resource path only. A query
-                # (?$select, ?$expand) must not change which rule matches, and must not
-                # reach the BMC on the rewritten path, where it could drop properties
-                # the merge hooks need. $select is applied to the final body below.
-                rewrite_path = path.split("?", 1)[0]
-                rewrite = get_request_rewrite(
-                    server_metadata.vendor, rewrite_path, client=client
-                )
-                if rewrite:
-                    backend_path, from_prefix, to_prefix, rule = rewrite
+                # Match and merge by resource path. Keep projection local so it
+                # cannot drop fields the hooks need. Only paging is opt-in.
+                rewrite_path, _, query = path.partition("?")
+                rewrite_path = rewrite_path.rstrip("/") or rewrite_path
+                rule = match_request_rewrite(server_metadata.vendor, rewrite_path)
+                if rule:
+                    page = rule.page_query(query)
                     resp = None
+                    original = False
+                    refreshed = False
                     try:
-                        try:
-                            resp = client.get(backend_path)
-                        except Exception:
-                            resp = None
-                        resp_status = getattr(resp, "status", 0) if resp else 0
-                        if self._is_upstream_auth_error(
-                            resp_status
-                        ) and self._recycle_client_on_auth_error(headers):
+                        # Only two transitions can repeat the GET, each once:
+                        # an explicit switch to the original URL and auth refresh.
+                        while True:
+                            # A session refresh can change discovery. Keep any
+                            # prepared response scoped to this attempt only.
+                            failure = RewriteFailure()
+                            blocked = False
+                            if original:
+                                route = (rewrite_path, rewrite_path, rewrite_path)
+                            elif rule.prepare_get is not None:
+                                prepared = rule.prepare_get(
+                                    client,
+                                    rewrite_path,
+                                    page_query=page,
+                                    failure=failure,
+                                )
+                                if prepared is None:
+                                    # No safe backend. Keep the public path for
+                                    # logging and share the usual one auth retry.
+                                    blocked = True
+                                    route = (rewrite_path, rewrite_path, rewrite_path)
+                                else:
+                                    route, resp = prepared
+                            elif not refreshed or not rule.allow_fallback:
+                                route = rule.resolve(client, rewrite_path)
+                            backend_path, from_prefix, to_prefix = route
+                            fetch_path = (
+                                f"{backend_path}?{sdk_page_query(page)}"
+                                if page
+                                else backend_path
+                            )
+                            try:
+                                if resp is None and not blocked:
+                                    resp = client.get(fetch_path)
+                            except Exception:
+                                if original or not rule.allow_fallback:
+                                    raise
+                                resp = None
+                            resp_status = getattr(resp, "status", 0)
+                            call = RewriteCall(
+                                client,
+                                rewrite_path,
+                                backend_path,
+                                from_prefix,
+                                to_prefix,
+                                page_query=page,
+                                failure=failure,
+                            )
+                            result = None
+                            if resp_status == 200:
+                                break
+                            can_retry = (
+                                not refreshed
+                                and self._recycle_client_on_auth_error(headers)
+                            )
+                            # A required GET inside a hook shares this request's
+                            # one auth retry with the main backend GET.
+                            retry_status = resp_status
+                            if blocked:
+                                result = failure.as_error()
+                                retry_status = result[1]
+                            elif not original and not (
+                                can_retry and self._is_upstream_auth_error(resp_status)
+                            ):
+                                decision = rule.resolve_error(call, resp_status)
+                                if isinstance(decision, FetchOriginal):
+                                    original = True
+                                    if (
+                                        resp_status != 404
+                                        or backend_path.rstrip("/") == rewrite_path
+                                    ):
+                                        break
+                                    release_rest_response(resp)
+                                    resp = None
+                                    continue
+                                result = decision
+                                if (
+                                    resp_status == 404
+                                    and result is not None
+                                    and result[1] == failure.status
+                                ):
+                                    retry_status = result[1]
+                            if not (
+                                can_retry and self._is_upstream_auth_error(retry_status)
+                            ):
+                                break
                             self.logger.warning(
                                 "Upstream %s on rewrite fetch %s; recreating client and retrying once",
-                                resp_status,
+                                retry_status,
                                 backend_path,
                             )
                             release_rest_response(resp)
                             resp = None
+                            refreshed = True
                             self._drop_client(base_url)
                             client = self._get_or_create_backend_client(
                                 base_url, headers
                             )
-                            try:
-                                resp = client.get(backend_path)
-                            except Exception:
-                                resp = None
-                            resp_status = getattr(resp, "status", 0) if resp else 0
-                        call = RewriteCall(
-                            client, rewrite_path, backend_path, from_prefix, to_prefix
-                        )
-                        if resp_status != 200 and rule.on_backend_error is not None:
-                            result = rule.on_backend_error(call, resp_status)
-                            if result is not None:
-                                body, status = result
+                        if result is not None:
+                            body, status, result_headers = result
+                            norm_status = "normalized" if status == 200 else "error"
+                            if status == 200:
                                 if isinstance(body, dict):
                                     _apply_collector_response_compat(body)
                                 body = _apply_select(body, path)
-                                self._record_metrics(
-                                    vendor_label,
-                                    model_label,
-                                    metrics_target,
-                                    method,
-                                    "200",
-                                    "normalized",
-                                    start,
-                                )
-                                return (body, server_metadata, 200, "normalized", {})
+                            self._record_metrics(
+                                vendor_label,
+                                model_label,
+                                metrics_target,
+                                method,
+                                str(status),
+                                norm_status,
+                                start,
+                            )
+                            return (
+                                body,
+                                server_metadata,
+                                status,
+                                norm_status,
+                                result_headers,
+                            )
                         if resp_status == 200:
                             body = getattr(resp, "dict", None)
                             if isinstance(body, dict):
                                 if rule.after_200_merge is not None:
                                     body = rule.after_200_merge(call, body)
-                                body = rewrite_response_body(
-                                    body, from_prefix, to_prefix
-                                )
+                                if not original:
+                                    body = rewrite_response_body(
+                                        body, from_prefix, to_prefix
+                                    )
                                 _apply_collector_response_compat(body)
                                 norm_status = "normalized"
                                 if (
@@ -1610,14 +1700,27 @@ class RedfishProxy:
                                     norm_status,
                                     self._extract_passthrough_headers(resp),
                                 )
+                        # Do not let the generic URL aliases bypass the rule's
+                        # choice of backend when its hooks decline the response.
+                        if original or not rule.allow_fallback:
+                            passthrough_headers = self._extract_passthrough_headers(
+                                resp
+                            )
+                            upstream = (
+                                self._upstream_body(resp),
+                                resp_status,
+                                client,
+                                passthrough_headers,
+                            )
+                            resp = None  # _upstream_body released the response.
                     finally:
                         release_rest_response(resp)
 
-            response_body, response_status, client, passthrough_headers = (
-                self._fetch_upstream_recoverable(
+            if upstream is None:
+                upstream = self._fetch_upstream_recoverable(
                     base_url, headers, client, path, method, body
                 )
-            )
+            response_body, response_status, client, passthrough_headers = upstream
             normalized_data, server_metadata, status, norm_status = (
                 self._build_proxy_response(
                     response_body,
@@ -1672,9 +1775,13 @@ class RedfishProxy:
         except Exception as e:
             self.logger.error(f"Request failed for {path}: {_describe_error(e)}")
             self.logger.info(traceback.format_exc())
-            status = (
-                _unreachable_status(e) or http.HTTPStatus.INTERNAL_SERVER_ERROR.value
-            )
+            if isinstance(e, InvalidRewriteResponse):
+                status = http.HTTPStatus.BAD_GATEWAY.value
+            else:
+                status = (
+                    _unreachable_status(e)
+                    or http.HTTPStatus.INTERNAL_SERVER_ERROR.value
+                )
             self._record_metrics(
                 vendor_label,
                 model_label,

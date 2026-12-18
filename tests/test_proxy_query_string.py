@@ -6,6 +6,22 @@ import logging
 from redpool.proxy import RedfishProxy, _apply_select
 
 
+def test_select_keeps_only_continuations_for_the_requested_properties():
+    nested = {
+        "Members": [{"@odata.id": "/one"}],
+        "Members@odata.nextLink": "?cursor=a",
+        "Members@odata.count": 2,
+        "Other@odata.nextLink": "?cursor=b",
+    }
+    body = {"Devices": nested, "Other@odata.nextLink": "?cursor=c"}
+    assert _apply_select(body, "/system?$select=Devices/Members") == {
+        "Devices": {
+            "Members": nested["Members"],
+            "Members@odata.nextLink": "?cursor=a",
+        }
+    }
+
+
 def test_select_keeps_named_and_odata_properties():
     body = {"@odata.id": "/x", "Name": "n", "Id": "1"}
     assert _apply_select(body, "/redfish/v1/Systems/1?$select=Name") == {
